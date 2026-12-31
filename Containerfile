@@ -1,4 +1,5 @@
-# Switchboard-Authorizer's image: a musl binary on Alpine, and nothing else.
+# Switchboard-Authorizer's image: a musl binary on Alpine, beside the
+# Python it runs its agent's script with.
 #
 # The container proxy is NOT in this image. The provider puts it beside
 # the program at run time.
@@ -8,8 +9,9 @@
 #
 #     podman build -f Containerfile .
 #
-# The Diverge SDK comes from crates.io, so the build needs the network
-# and nothing else beside the repository.
+# The Diverge SDK comes from crates.io, and Python from Alpine's own
+# packages, so the build needs the network and nothing else beside the
+# repository.
 #
 # Base images are pinned by digest, so the same source builds the same
 # image. Change them deliberately.
@@ -32,7 +34,19 @@ RUN cargo build --release --locked -p switchboard-authorizer
 # alpine:latest, by digest.
 FROM docker.io/library/alpine@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 
+# Python, with its standard library and no pip: a script has nothing else.
+RUN apk add --no-cache python3
+
+# The account a script runs as: one with nothing. Its numbers are the
+# program's own, `ACCOUNT` in `run.rs`.
+RUN addgroup -g 61234 script \
+    && adduser -D -H -u 61234 -G script -h / -s /sbin/nologin script
+
 COPY --from=build /build/target/release/switchboard-authorizer /usr/local/bin/switchboard-authorizer
+
+# What starts a script, and the module a script decides with. They are
+# root's, and a script may only read them.
+COPY python /usr/local/lib/switchboard
 
 # What the image says of itself: its type, its name, the schema of its
 # arguments, what it needs, and its icons, read by the registry when the
