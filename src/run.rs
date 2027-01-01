@@ -1,4 +1,4 @@
-//! The script, checked and tried.
+//! The script, checked and tried, and whatever else is run shut in.
 //!
 //! The rules:
 //!
@@ -29,7 +29,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::confine::Order;
 
-/// The longest a trial may run, in seconds: rule 3.
+/// The longest anything may run that states a limit, in seconds: rule 3.
 const LONGEST: u64 = 60;
 
 /// How much of the start of what a script printed is answered: rule 4.
@@ -38,15 +38,15 @@ const HEAD: usize = 10_000;
 /// How much of its end.
 const TAIL: usize = 20_000;
 
-/// How large an answer may be, in bytes.
+/// How large what is written as an answer may be, in bytes.
 const ANSWER: u64 = 1024 * 1024;
 
 /// How much memory a script may have, in bytes, Python's own included.
-const MEMORY: u64 = 64 * 1024 * 1024;
+pub const MEMORY: u64 = 64 * 1024 * 1024;
 
 /// The account a script runs as, by its user and its group: the
 /// `Containerfile` makes it.
-const ACCOUNT: (u32, u32) = (61234, 61234);
+pub const ACCOUNT: (u32, u32) = (61234, 61234);
 
 /// Where what starts a script is, and the module it imports.
 const LIBRARY: &str = "/usr/local/lib/switchboard";
@@ -110,22 +110,35 @@ impl Output {
 }
 
 /// `text`, by its two ends where it is long: rule 4.
-fn ends(text: &str) -> String {
+pub fn ends(text: &str) -> String {
     let mut output = Output::default();
     output.take(text.as_bytes());
     output.said()
 }
 
 /// How a run ended.
-struct Ran {
-    /// What it answered; nothing where it ended with no answer.
-    answer: Option<Map<String, Value>>,
-    /// What it printed.
-    output: String,
+pub struct Ran {
+    /// What it wrote as its answer, its output.
+    pub answer: Vec<u8>,
+    /// What it printed, and its errors.
+    pub printed: String,
     /// Its exit code; nothing where it reached its time limit.
-    code: Option<i32>,
+    pub code: Option<i32>,
     /// How long it ran.
-    seconds: f64,
+    pub seconds: f64,
+}
+
+/// The limit a call states, in seconds: rule 3.
+pub fn limit(seconds: u64) -> Result<Duration, String> {
+    match (1..=LONGEST).contains(&seconds) {
+        true => Ok(Duration::from_secs(seconds)),
+        false => Err(format!("`timeout_seconds` is from 1 to {LONGEST}, and {seconds} is not")),
+    }
+}
+
+/// What loads a program of the image's.
+pub fn loader() -> PathBuf {
+    PathBuf::from(format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH))
 }
 
 /// What runs scripts: rule 5.
@@ -135,7 +148,6 @@ pub struct Runner(Arc<Mutex<()>>);
 /// The order a script is run by.
 async fn ordered() -> Result<Order, String> {
     let python = tokio::fs::canonicalize(PYTHON).await.map_err(|error| format!("there is no Python: {error}"))?;
-    let loader = PathBuf::from(format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH));
     let arguments = ["-I", "-S", "-B", "-u", "-X", "utf8"].iter().map(|flag| flag.to_string()).chain([format!("{LIBRARY}/run.py")]).collect();
     Ok(Order {
         program: python.clone(),
@@ -143,8 +155,8 @@ async fn ordered() -> Result<Order, String> {
         environment: vec![("LANG".to_string(), "C.UTF-8".to_string())],
         directory: PathBuf::from(LIBRARY),
         account: ACCOUNT,
-        read: vec![PathBuf::from("/usr/lib"), PathBuf::from("/lib"), PathBuf::from(LIBRARY)],
-        execute: vec![python, loader],
+        read: ["/usr/lib", "/lib", LIBRARY, "/dev/urandom", "/dev/random", "/dev/zero"].iter().map(PathBuf::from).collect(),
+        execute: vec![python, loader()],
         memory: MEMORY,
     })
 }
@@ -180,11 +192,11 @@ fn end(script: &mut tokio::process::Child) {
 }
 
 impl Runner {
-    /// Run Python on `asked`, to its end or to `limit`.
-    async fn run(&self, asked: Value, limit: Option<Duration>) -> Result<Ran, String> {
+    /// Run `order` with `asked` as its input, to its end or to `limit`.
+    pub async fn run(&self, order: &Order, asked: String, limit: Option<Duration>) -> Result<Ran, String> {
         // Rule 5.
         let held = self.0.clone().lock_owned().await;
-        let order = serde_json::to_string(&ordered().await?).map_err(|error| error.to_string())?;
+        let order = serde_json::to_string(order).map_err(|error| error.to_string())?;
         let mut script = tokio::process::Command::new(launcher()?).arg("--launch").arg(order).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|error| format!("the script could not be run: {error}"))?;
         // Rule 6: it is waited for by a task of its own, which a caller
         // that goes away tells to end it.
@@ -193,7 +205,7 @@ impl Runner {
             let began = Instant::now();
             let (Some(mut input), Some(answer), Some(printed)) = (script.stdin.take(), script.stdout.take(), script.stderr.take()) else { return Err("the script has no input or no output".to_string()) };
             // Not written whole by a script that ended before it read it.
-            let given = tokio::spawn(async move { drop(input.write_all(asked.to_string().as_bytes()).await) });
+            let given = tokio::spawn(async move { drop(input.write_all(asked.as_bytes()).await) });
             let answered = tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let _ = answer.take(ANSWER + 1).read_to_end(&mut bytes).await;
@@ -216,15 +228,15 @@ impl Runner {
             drop(held);
             let code = ended.map_err(|error| format!("the script could not be waited for: {error}"))?.code();
             let _ = given.await;
-            let (answer, output) = (answered.await.unwrap_or_default(), printed.await.unwrap_or_default());
+            let (answer, printed) = (answered.await.unwrap_or_default(), printed.await.unwrap_or_default());
             // One that could not be shut in was not run.
-            if code == Some(crate::UNCONFINED) && output.contains("the script was not run, because") {
-                return Err(output.trim().to_string());
+            if code == Some(crate::UNCONFINED) && printed.contains("the script was not run, because") {
+                return Err(printed.trim().to_string());
             }
             if answer.len() as u64 > ANSWER {
-                return Err(format!("the script's answer is over {ANSWER} bytes"));
+                return Err(format!("what it answered is over {ANSWER} bytes"));
             }
-            Ok(Ran { answer: serde_json::from_slice(&answer).ok(), output, code: if timed_out { None } else { Some(code.unwrap_or(-1)) }, seconds })
+            Ok(Ran { answer, printed, code: if timed_out { None } else { Some(code.unwrap_or(-1)) }, seconds })
         });
         let ran = waited.await;
         drop(stay);
@@ -233,8 +245,8 @@ impl Runner {
 
     /// Whether `script` is Python: rule 2. The error says the line.
     pub async fn check(&self, script: &str) -> Result<(), String> {
-        let ran = self.run(json!({ "script": script }), None).await?;
-        let answer = ran.answer.ok_or_else(|| format!("the script could not be checked, and nothing was changed: {}", ran.output.trim()))?;
+        let ran = self.run(&ordered().await?, json!({ "script": script }).to_string(), None).await?;
+        let answer: Map<String, Value> = serde_json::from_slice(&ran.answer).map_err(|_| format!("the script could not be checked, and nothing was changed: {}", ran.printed.trim()))?;
         match answer.get("syntax") {
             None => Ok(()),
             Some(wrong) => {
@@ -250,13 +262,11 @@ impl Runner {
 
     /// `test_script`: what `script` decides of the question.
     pub async fn test(&self, script: &str, asked: &Test) -> Result<Value, String> {
-        if !(1..=LONGEST).contains(&asked.timeout_seconds) {
-            return Err(format!("`timeout_seconds` is from 1 to {LONGEST}, and {} is not", asked.timeout_seconds));
-        }
+        let limit = limit(asked.timeout_seconds)?;
         serde_json::from_value::<Creator>(Value::Object(asked.caller.clone())).map_err(|error| format!("`caller` is not one a civilization states: {error}"))?;
         let question = json!({ "caller": asked.caller, "path": asked.path, "request": asked.request });
-        let ran = self.run(json!({ "script": script, "question": question }), Some(Duration::from_secs(asked.timeout_seconds))).await?;
-        let mut said = match (ran.answer, ran.code) {
+        let ran = self.run(&ordered().await?, json!({ "script": script, "question": question }).to_string(), Some(limit)).await?;
+        let mut said = match (serde_json::from_slice::<Map<String, Value>>(&ran.answer).ok(), ran.code) {
             (_, None) => Map::from_iter([("timed_out".to_string(), json!(true))]),
             (Some(answer), _) => answer,
             (None, Some(code)) => Map::from_iter([("error".to_string(), json!(format!("the script ended without deciding, with the exit code {code}")))]),
@@ -266,8 +276,8 @@ impl Runner {
                 *text = ends(text);
             }
         }
-        if !ran.output.is_empty() {
-            said.insert("output".to_string(), json!(ran.output));
+        if !ran.printed.is_empty() {
+            said.insert("output".to_string(), json!(ran.printed));
         }
         said.insert("seconds".to_string(), json!((ran.seconds * 1000.0).round() / 1000.0));
         Ok(Value::Object(said))

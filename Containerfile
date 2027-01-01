@@ -35,7 +35,10 @@ RUN cargo build --release --locked -p switchboard-authorizer
 FROM docker.io/library/alpine@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 
 # Python, with its standard library and no pip: a script has nothing else.
-RUN apk add --no-cache python3
+# And what an agent works on its script with: GNU's own `grep`, `sed` and
+# `awk`, each a program by itself. Alpine's are one program with a shell in
+# it, and have no sandbox mode.
+RUN apk add --no-cache python3 grep sed gawk
 
 # The account a script runs as: one with nothing. Its numbers are the
 # program's own, `ACCOUNT` in `run.rs`.

@@ -1,5 +1,5 @@
-//! The script's text: read, searched, edited and spliced. Nothing here
-//! keeps anything or runs anything.
+//! The script's text: read and edited. Nothing here keeps anything or
+//! runs anything.
 //!
 //! The rules:
 //!
@@ -12,7 +12,6 @@
 
 use std::fmt::Write as _;
 
-use regex::Regex;
 use serde::Deserialize;
 
 /// How large a script may be, in bytes: rule 3.
@@ -20,12 +19,6 @@ pub const LARGEST: usize = 256 * 1024;
 
 /// How many lines one reading answers at most.
 pub const READ: usize = 1000;
-
-/// How many matching lines a search answers at most.
-pub const FOUND: usize = 200;
-
-/// How many lines around a match, or around a change, may be shown.
-pub const AROUND: usize = 20;
 
 /// How many lines of a change are shown at most.
 const SHOWN: usize = 100;
@@ -99,38 +92,6 @@ pub fn read(text: &str, start: Option<usize>, end: Option<usize>) -> Result<Stri
     Ok(shown)
 }
 
-/// The lines `pattern` matches, each with `around` lines beside it. A
-/// match is `<number>:<line>`, and a line beside one `<number>-<line>`.
-pub fn search(text: &str, pattern: &str, around: usize) -> Result<String, String> {
-    if around > AROUND {
-        return Err(format!("`context` is at most {AROUND} lines"));
-    }
-    let pattern = Regex::new(pattern).map_err(|error| format!("`pattern` is no regular expression: {error}"))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let found: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| pattern.is_match(line)).map(|(at, _)| at).collect();
-    if found.is_empty() {
-        return Ok("No line matches.\n".to_string());
-    }
-    let mut shown = format!("{} of {} lines match.\n", found.len(), lines.len());
-    if found.len() > FOUND {
-        let _ = writeln!(shown, "The first {FOUND} are here.");
-    }
-    let told = &found[..found.len().min(FOUND)];
-    let mut next = 0;
-    for at in told {
-        let (first, last) = (at.saturating_sub(around).max(next), (at + around).min(lines.len() - 1));
-        if around > 0 && next > 0 && first > next {
-            shown.push_str("--\n");
-        }
-        for (beside, line) in lines.iter().enumerate().take(last + 1).skip(first) {
-            let mark = if told.binary_search(&beside).is_ok() { ':' } else { '-' };
-            let _ = writeln!(shown, "{}{mark}{}", beside + 1, line);
-        }
-        next = next.max(last + 1);
-    }
-    Ok(shown)
-}
-
 /// Where `old` begins in `text`, every place, those that overlap
 /// included: text that is there twice in any way names no one place.
 fn places(text: &str, old: &str) -> Vec<usize> {
@@ -171,35 +132,6 @@ pub fn edit(text: &str, edits: &[Edit]) -> Result<String, String> {
         fits(&text).map_err(wrong)?;
     }
     Ok(text)
-}
-
-/// `text` with `delete` lines removed at line `start` and `insert` put
-/// there. `start` may be one past the last line, which adds to the end.
-pub fn splice(text: &str, start: usize, delete: usize, insert: &str) -> Result<String, String> {
-    let lines = lines(text);
-    if start == 0 || start > lines.len() + 1 {
-        return Err(format!("`start_line` is from 1 to {}, one past the last line, and {start} is not", lines.len() + 1));
-    }
-    let left = lines.len() + 1 - start;
-    if delete > left {
-        return Err(format!("there are {left} lines from line {start} on, and `delete_lines` is {delete}"));
-    }
-    let (before, after) = (lines[..start - 1].concat(), lines[start - 1 + delete..].concat());
-    let mut spliced = before;
-    let insert = tidy(insert);
-    // What is put in is whole lines: it neither joins the line before it
-    // nor is joined by the one after.
-    if !insert.is_empty() {
-        if !spliced.is_empty() && !spliced.ends_with('\n') {
-            spliced.push('\n');
-        }
-        spliced.push_str(&insert);
-        if !insert.ends_with('\n') {
-            spliced.push('\n');
-        }
-    }
-    spliced.push_str(&after);
-    Ok(spliced)
 }
 
 /// What is different in `new`, numbered, with three lines around it.
@@ -249,17 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn a_script_is_searched() {
-        assert_eq!(search(TEXT, "^two$", 0).expect("searched"), "2 of 4 lines match.\n2:two\n4:two\n");
-        assert_eq!(search(TEXT, "two", 1).expect("searched"), "2 of 4 lines match.\n1-one\n2:two\n3-three\n4:two\n");
-        assert_eq!(search("a\nb\nc\nd\na\n", "a", 1).expect("searched"), "2 of 5 lines match.\n1:a\n2-b\n--\n4-d\n5:a\n");
-        assert_eq!(search(TEXT, "four", 3).expect("searched"), "No line matches.\n");
-        assert!(search("", "x", 0).expect("searched").contains("No line"));
-        assert!(search(TEXT, "(", 0).is_err() && search(TEXT, "x", AROUND + 1).is_err());
-        assert!(search(&"x\n".repeat(FOUND + 1), "x", 0).expect("searched").contains("first 200"));
-    }
-
-    #[test]
     fn an_edit_is_of_one_place_or_of_all() {
         assert_eq!(edit(TEXT, &[one("three", "3", false)]).expect("edited"), "one\ntwo\n3\ntwo\n");
         assert_eq!(edit(TEXT, &[one("two", "2", true)]).expect("edited"), "one\n2\nthree\n2\n");
@@ -274,23 +195,6 @@ mod tests {
         assert!(absent.contains("edit 2") && absent.contains("not in the script"), "{absent}");
         assert!(edit(TEXT, &[]).is_err() && edit(TEXT, &[one("", "x", false)]).is_err());
         assert!(edit("aaaa", &[one("a", &"b".repeat(LARGEST), true)]).expect_err("large").contains("at most"));
-    }
-
-    #[test]
-    fn lines_are_spliced() {
-        assert_eq!(splice(TEXT, 1, 0, "zero").expect("spliced"), "zero\none\ntwo\nthree\ntwo\n");
-        assert_eq!(splice(TEXT, 2, 2, "2\n3\n").expect("spliced"), "one\n2\n3\ntwo\n");
-        assert_eq!(splice(TEXT, 5, 0, "five").expect("spliced"), "one\ntwo\nthree\ntwo\nfive\n");
-        assert_eq!(splice(TEXT, 4, 1, "").expect("spliced"), "one\ntwo\nthree\n");
-        assert_eq!(splice(TEXT, 1, 4, "").expect("spliced"), "");
-        assert_eq!(splice("a\nb", 3, 0, "c\r\nd").expect("spliced"), "a\nb\nc\nd\n");
-        assert_eq!(splice("a\nb", 1, 1, "c").expect("spliced"), "c\nb");
-        assert_eq!(splice("", 1, 0, "a").expect("spliced"), "a\n");
-        // An empty line is a line.
-        assert_eq!(splice("a\n", 1, 0, "\n").expect("spliced"), "\na\n");
-        for (start, delete) in [(0, 0), (6, 0), (4, 2), (5, 1), (1, usize::MAX)] {
-            assert!(splice(TEXT, start, delete, "x").is_err(), "{start} {delete}");
-        }
     }
 
     #[test]

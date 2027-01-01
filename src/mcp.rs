@@ -3,8 +3,8 @@
 //! To add a tool: a parameters type, an entry in [`NAMES`] and in
 //! [`all`], and an arm in [`called`].
 //!
-//! Every change of the script goes through [`change`]: a change that is
-//! no Python, or that changes nothing, makes no version.
+//! Every change of the script is made between [`begin`] and [`keep`]: one
+//! that is no Python, or that changes nothing, makes no version.
 
 use std::sync::Arc;
 
@@ -15,14 +15,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::MutexGuard;
 
 use crate::NAME;
+use crate::filter::{self, Grep, Program, Rewrite};
 use crate::run::Test;
 use crate::script::{self, Edit};
 use crate::state::{Shared, State};
+use crate::store::Version;
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 8] = ["read_script", "search_script", "write_script", "edit_script", "splice_script", "list_script_versions", "restore_script_version", "test_script"];
+const NAMES: [&str; 9] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "restore_script_version", "test_script"];
 
 /// `read_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -39,17 +42,6 @@ struct Read {
     version: Option<i64>,
 }
 
-/// `search_script`'s parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Search {
-    /// The regular expression, matched against each line.
-    pattern: String,
-    /// How many lines to show around each match, 20 at most. Absent, 0.
-    #[serde(default)]
-    context: usize,
-}
-
 /// `write_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -64,22 +56,6 @@ struct Write {
 struct Edits {
     /// The replacements, made in order, each on what the one before it left.
     edits: Vec<Edit>,
-}
-
-/// `splice_script`'s parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Splice {
-    /// The version the line numbers are of.
-    version: i64,
-    /// The line to splice at, from 1. One past the last adds to the end.
-    start_line: usize,
-    /// How many lines to remove from there. Absent, 0.
-    #[serde(default)]
-    delete_lines: usize,
-    /// The lines to put there. Absent, none.
-    #[serde(default)]
-    text: String,
 }
 
 /// `restore_script_version`'s parameters.
@@ -102,10 +78,11 @@ fn all() -> Vec<Tool> {
             "read_script",
             "Read your script, with its version and its line numbers: at most 1000 lines at once. The script is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. It is not asked about real requests yet: every one is refused.",
         ),
-        tool::<Search>("search_script", "Find the lines of your script that match a regular expression."),
         tool::<Write>("write_script", "Replace your whole script. Every change of the script is a new version, and one that is not valid Python is refused."),
         tool::<Edits>("edit_script", "Replace exact text in your script. All of the edits are made, or none."),
-        tool::<Splice>("splice_script", "Insert, remove or replace lines of your script by their numbers. Refused where the script is no longer at `version`."),
+        tool::<Grep>("grep_script", "Run GNU grep on your script. It is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("sed_script", "Run GNU sed on your script, to see what it prints or, with `save`, to make that the script. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("awk_script", "Run GNU awk on your script, to see what it prints or, with `save`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
         tool::<Nothing>("list_script_versions", "List the versions of your script, the newest first. The last 100 are kept, and version 0, the one it began as."),
         tool::<Restore>("restore_script_version", "Make an older version of your script the current one, as a new version."),
         tool::<Test>("test_script", "Run your script on a request you make up, and see its decision, what it printed, and its error. Nothing is authorized or refused by it."),
@@ -123,24 +100,39 @@ fn parameters<P: DeserializeOwned>(arguments: JsonObject) -> Result<P, String> {
     serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("the parameters are not what this tool takes: {error}"))
 }
 
-/// Make what `to` makes of the script its next version. Where `from` is
-/// given, only if that is the version it is at.
-async fn change(state: &State, from: Option<i64>, to: impl FnOnce(&str) -> Result<String, String>) -> Result<String, String> {
-    let _changing = state.changing.lock().await;
+/// Begin a change: nothing else changes the script until what is answered
+/// is let go. Where `version` is given, only if the script is at it.
+async fn begin(state: &State, version: Option<i64>) -> Result<(MutexGuard<'_, ()>, Version), String> {
+    let changing = state.changing.lock().await;
     let now = state.store.get(None).await?;
-    if let Some(from) = from.filter(|from| *from != now.version) {
-        return Err(format!("the script is at version {}, and not {from}: read it again. Nothing was changed", now.version));
+    match version {
+        Some(version) if version != now.version => Err(format!("the script is at version {}, and not {version}: read it again. Nothing was changed", now.version)),
+        _ => Ok((changing, now)),
     }
-    let script = to(&now.script)?;
-    script::fits(&script)?;
+}
+
+/// Make `script` the version after `now`, and say what changed.
+async fn keep(state: &State, now: &Version, script: &str) -> Result<String, String> {
+    script::fits(script)?;
     if script == now.script {
         return Err(format!("that changes nothing: the script is still at version {}", now.version));
     }
-    state.runner.check(&script).await?;
-    match state.store.add(now.version, &script).await? {
-        Some(version) => Ok(format!("Version {version}. {}", script::changed(&now.script, &script))),
+    state.runner.check(script).await?;
+    match state.store.add(now.version, script).await? {
+        Some(version) => Ok(format!("Version {version}. {}", script::changed(&now.script, script))),
         None => Err("the script was changed by another call meanwhile: read it again. Nothing was changed".to_string()),
     }
+}
+
+/// `sed_script` and `awk_script`.
+async fn rewrite(state: &State, program: Program, asked: Rewrite) -> Result<String, String> {
+    if !asked.save {
+        let kept = state.store.get(asked.version).await?;
+        return Ok(filter::run(&state.runner, program, &kept.script, &asked.arguments, asked.timeout_seconds).await?.shown());
+    }
+    let (_changing, now) = begin(state, asked.version).await?;
+    let wrote = filter::run(&state.runner, program, &now.script, &asked.arguments, asked.timeout_seconds).await?;
+    keep(state, &now, &wrote.script()?).await
 }
 
 /// Call the tool `name`.
@@ -151,23 +143,23 @@ async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Valu
             let kept = state.store.get(asked.version).await?;
             json!(format!("Version {}. {}", kept.version, script::read(&kept.script, asked.start_line, asked.end_line)?))
         }
-        "search_script" => {
-            let asked: Search = parameters(arguments)?;
-            let kept = state.store.get(None).await?;
-            json!(format!("Version {}. {}", kept.version, script::search(&kept.script, &asked.pattern, asked.context)?))
-        }
         "write_script" => {
             let asked: Write = parameters(arguments)?;
-            json!(change(state, None, |_| Ok(script::tidy(&asked.script))).await?)
+            let (_changing, now) = begin(state, None).await?;
+            json!(keep(state, &now, &script::tidy(&asked.script)).await?)
         }
         "edit_script" => {
             let asked: Edits = parameters(arguments)?;
-            json!(change(state, None, |now| script::edit(now, &asked.edits)).await?)
+            let (_changing, now) = begin(state, None).await?;
+            json!(keep(state, &now, &script::edit(&now.script, &asked.edits)?).await?)
         }
-        "splice_script" => {
-            let asked: Splice = parameters(arguments)?;
-            json!(change(state, Some(asked.version), |now| script::splice(now, asked.start_line, asked.delete_lines, &asked.text)).await?)
+        "grep_script" => {
+            let asked: Grep = parameters(arguments)?;
+            let kept = state.store.get(asked.version).await?;
+            json!(filter::run(&state.runner, Program::Grep, &kept.script, &asked.arguments, asked.timeout_seconds).await?.shown())
         }
+        "sed_script" => json!(rewrite(state, Program::Sed, parameters(arguments)?).await?),
+        "awk_script" => json!(rewrite(state, Program::Awk, parameters(arguments)?).await?),
         "list_script_versions" => {
             let Nothing {} = parameters(arguments)?;
             json!({ "versions": state.store.list().await? })
@@ -175,7 +167,8 @@ async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Valu
         "restore_script_version" => {
             let asked: Restore = parameters(arguments)?;
             let kept = state.store.get(Some(asked.version)).await?;
-            json!(change(state, None, |_| Ok(kept.script)).await?)
+            let (_changing, now) = begin(state, None).await?;
+            json!(keep(state, &now, &kept.script).await?)
         }
         "test_script" => {
             let asked: Test = parameters(arguments)?;

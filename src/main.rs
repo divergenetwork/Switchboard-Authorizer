@@ -27,6 +27,7 @@ mod api;
 mod arguments;
 mod authorizer;
 mod confine;
+mod filter;
 mod mcp;
 mod register;
 mod run;

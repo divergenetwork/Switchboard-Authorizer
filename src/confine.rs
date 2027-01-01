@@ -1,5 +1,7 @@
 //! What confines a script: the program run again as a launcher, which
-//! shuts itself in and then becomes the script's Python.
+//! shuts itself in and then becomes the script's Python. What an agent
+//! reads and edits the script with, `grep`, `sed` and `awk`, is run the
+//! same way, and "the script" below is any of them.
 //!
 //! The proxy beside this tool answers on the container's loopback with
 //! no credential: the civilization as this tool, and Postgres as its
@@ -103,9 +105,8 @@ mod linux {
 
     use super::Order;
 
-    /// The devices a script may read and write, and those it may read.
+    /// The one device anything may write to: it keeps nothing.
     const WRITTEN: [&str; 1] = ["/dev/null"];
-    const READ: [&str; 3] = ["/dev/urandom", "/dev/random", "/dev/zero"];
 
     /// How many descriptors a script may have open.
     const OPEN: u64 = 64;
@@ -274,8 +275,6 @@ mod linux {
             .add_rules(path_beneath_rules(&order.execute, AccessFs::ReadFile | AccessFs::Execute))
             .map_err(failed)?
             .add_rules(path_beneath_rules(WRITTEN, AccessFs::ReadFile | AccessFs::WriteFile))
-            .map_err(failed)?
-            .add_rules(path_beneath_rules(READ, AccessFs::ReadFile))
             .map_err(failed)?
             .restrict_self()
             .map_err(failed)?;
