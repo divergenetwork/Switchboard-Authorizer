@@ -22,14 +22,14 @@
 
 Lets an agent decide what others may do on your civilization, with a Python script it writes.
 
-**It is not finished: it refuses every request.** The agent can write its script and test it, but the
+**It is not finished: it refuses every request.** The agent can write its script, but the
 script is not asked about real requests yet. Do not name this tool as an `authorizer` until it is:
 whatever does can do nothing.
 
 ## Before you start
 
 It needs a provider whose kernel has Landlock: Linux 5.13 or later, with it enabled. Without it the
-agent can read its script, and can neither change it nor test it.
+agent can do nothing with its script but load what it saved.
 
 ## Setting it up
 
@@ -81,17 +81,20 @@ A new script returns `Queue()` for everything.
 
 | tool | what it does |
 |---|---|
-| `read_script` | reads the script, or some of its lines |
 | `write_script` | replaces the whole script |
-| `edit_script` | replaces exact text in it |
-| `grep_script` | runs GNU `grep` on it |
+| `edit_script` | replaces, inserts and deletes lines by number |
+| `grep_script` | runs GNU `grep` on it, to read it or to search it |
 | `sed_script`, `awk_script` | run GNU `sed` or `awk` on it, to see what that prints or to make it the script |
-| `list_script_versions` | lists the versions of the script |
-| `restore_script_version` | goes back to one |
-| `test_script` | runs the script on a request the agent makes up, for 60 seconds at most |
+| `list_script_versions` | lists the versions it saved |
+| `save_script_version` | saves a copy of the script under a name |
+| `load_script_version` | replaces the script with a version |
+| `delete_script_version` | deletes a version |
 
-A change that is not valid Python is refused, and the script stays as it was. A script is at most
-256 KiB.
+- **There is one active script**, which every tool works on. Each change of it is kept at once.
+- **A version is a copy the agent saves itself**, by a name. Nothing is saved by itself, so a change can be
+  undone only by loading a version saved before it.
+- **A change that is not valid Python is refused**, and the script stays as it was. A script is at most
+  256 KiB.
 
 ## What a script cannot do
 
@@ -104,7 +107,7 @@ use 64 MiB of memory, Python's own included.
 
 ## What it keeps
 
-The last 100 versions of the script. They stay when the tool is detached from the agent, and are gone when
-the tool or the agent is deleted.
+The active script, and up to 100 versions. They stay when the tool is detached from the agent, and are gone
+when the tool or the agent is deleted.
 
 Source: [github.com/divergenetwork/Switchboard-Authorizer](https://github.com/divergenetwork/Switchboard-Authorizer).
