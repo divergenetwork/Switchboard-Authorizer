@@ -69,6 +69,13 @@ fn lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
+/// Lines `start` to `end` as they are, as far as there are such lines:
+/// what is outside the script is passed over.
+pub fn read(text: &str, start: Option<usize>, end: Option<usize>) -> String {
+    let first = start.unwrap_or(1).max(1);
+    lines(text).into_iter().take(end.unwrap_or(usize::MAX)).skip(first - 1).collect()
+}
+
 /// An edit, as what it does to the lines there are: at `at`, how many
 /// lines stay before it, `removed` lines go and `text` comes.
 struct Cut {
@@ -209,6 +216,25 @@ mod tests {
 
     fn delete(start: usize, end: usize) -> serde_json::Value {
         json!({ "delete": { "start_line": start, "end_line": end } })
+    }
+
+    #[test]
+    fn what_a_range_covers_is_read() {
+        for (start, end, said) in [
+            (None, None, TEXT),
+            (Some(2), Some(3), "2\n3\n"),
+            (Some(4), None, "4\n5\n"),
+            (None, Some(1), "1\n"),
+            (Some(4), Some(900), "4\n5\n"),
+            (Some(0), Some(usize::MAX), TEXT),
+            (Some(6), Some(9), ""),
+            (Some(usize::MAX), None, ""),
+            (Some(3), Some(2), ""),
+            (None, Some(0), ""),
+        ] {
+            assert_eq!(read(TEXT, start, end), said, "{start:?} {end:?}");
+        }
+        assert_eq!((read("a\nb", Some(2), None).as_str(), read("", None, None).as_str()), ("b", ""));
     }
 
     #[test]

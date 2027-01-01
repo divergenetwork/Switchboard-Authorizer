@@ -23,7 +23,19 @@ use crate::script::{self, Edit};
 use crate::state::{Shared, State};
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 9] = ["write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version"];
+const NAMES: [&str; 10] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version"];
+
+/// `read_script`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    /// The first line to read, from 1. Absent, the first there is.
+    #[serde(default)]
+    start_line: Option<usize>,
+    /// The last line to read. Absent, or past the end, the last there is.
+    #[serde(default)]
+    end_line: Option<usize>,
+}
 
 /// `write_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -69,13 +81,14 @@ struct Nothing {}
 /// Every tool, as `tools/list` states them.
 fn all() -> Vec<Tool> {
     vec![
+        tool::<Read>("read_script", "Read your active script, or a range of its lines, as it is: with no line numbers. `grep_script` with `[\"-n\", \"\"]` shows them."),
         tool::<Write>(
             "write_script",
             "Replace your whole active script. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. It is not asked about requests yet: every one is refused. A change that is not valid Python is refused.",
         ),
         tool::<Edits>("edit_script", "Replace, insert and delete lines of your active script by their numbers. All of the edits are made, or none. Answers what changed."),
-        tool::<Grep>("grep_script", "Run GNU grep on your active script: `[\"-n\", \"\"]` reads all of it with its line numbers. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
-        tool::<Rewrite>("sed_script", "Run GNU sed on your active script, to see what it prints or, with `apply`, to make that the script: `[\"-n\", \"10,40p\"]` reads lines 10 to 40. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
+        tool::<Grep>("grep_script", "Run GNU grep on your active script: `[\"-n\", \"\"]` shows every line with its number. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("sed_script", "Run GNU sed on your active script, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
         tool::<Rewrite>("awk_script", "Run GNU awk on your active script, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
         tool::<Nothing>("list_script_versions", "List the versions you saved, the last saved first, and whether each is the same as the active script."),
         tool::<Save>("save_script_version", "Save a copy of your active script as a version. Nothing is saved by itself: save before a change you may want to undo. At most 100 are kept."),
@@ -125,6 +138,10 @@ async fn rewrite(state: &State, program: Program, asked: Rewrite) -> Result<Stri
 /// `changing` from before it reads it.
 async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Value, String> {
     Ok(match name {
+        "read_script" => {
+            let asked: Read = parameters(arguments)?;
+            json!(run::ends(&script::read(&state.store.active().await?, asked.start_line, asked.end_line)))
+        }
         "write_script" => {
             let asked: Write = parameters(arguments)?;
             let _changing = state.changing.lock().await;
