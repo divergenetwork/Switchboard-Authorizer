@@ -81,7 +81,7 @@ struct Named {
 #[serde(deny_unknown_fields)]
 struct Test {
     /// Who makes the request:
-    /// `{"type":"agent","template":"<agent template id>","index":0}`,
+    /// `{"type":"agent","template":"<agent template id>","index":1}`,
     /// `{"type":"client","identity":{"issuer":"…","subject":"…"}}`, or
     /// `{"type":"tool","template":"<tool template id>","owner":"template"}`.
     caller: JsonObject,
