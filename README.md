@@ -5,9 +5,6 @@ authorizer that an agent operates, with a Python script it writes. What
 it does and how it is set up is in
 [its document](.diverge/DIVERGE.md).
 
-It is not finished: the agent can write its script, and every request is
-refused.
-
 What follows is for building and releasing the image.
 
 ## Building
