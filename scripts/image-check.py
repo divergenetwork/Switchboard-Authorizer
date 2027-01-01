@@ -1,6 +1,9 @@
 """What `scripts/image-check.sh` calls the image with: see there."""
 
 import json
+import re
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,14 +48,14 @@ for attempt in range(100):
         time.sleep(0.1)
 
 digest = "sha256:" + "0" * 64
-registration = {"arguments": {}, "template": "77aa", "image": {"digest": digest, "references": []}, "kind": "tool", "owner": {"agent": {"template": "9f2c", "index": 2, "name": "operator"}}}
+registration = {"arguments": {"concurrency": 4}, "template": "77aa", "image": {"digest": digest, "references": []}, "kind": "tool", "owner": {"agent": {"template": "9f2c", "index": 2, "name": "operator"}}}
 assert post("/register", registration)[0] == 204
 assert post("/api/anything", {})[0] == 404
 
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
 rpc("notifications/initialized", {}, None)
 tools = rpc("tools/list", {})["tools"]
-assert len(tools) == 12
+assert len(tools) == 17
 print("tools/list is %d bytes" % len(json.dumps(tools)))
 
 def read():
@@ -103,12 +106,12 @@ print(call("awk_script", failed=True, arguments=["BEGIN { system(\"id\") }"], ti
 changed = read()
 
 # The handler, which is held.
-assert "no version" in call("set_handler", failed=True, version="absent")
-print(call("set_handler", version="good"))
+assert "no version" in call("set_handler", failed=True, version="absent", timeout_seconds=5)
+print(call("set_handler", version="good", timeout_seconds=5))
 assert "is the handler" in call("save_script_version", failed=True, version="good", overwrite=True)
 assert "is the handler" in call("delete_script_version", failed=True, version="good")
 call("save_script_version", version="better", overwrite=False)
-print(call("set_handler", version="better"))
+print(call("set_handler", version="better", timeout_seconds=5))
 assert [one["version"] for one in call("list_script_versions")["versions"] if one["handler"]] == ["better"]
 print(call("clear_handler"))
 assert "no handler" in call("clear_handler", failed=True)
@@ -126,6 +129,67 @@ print(call("delete_script_version", version="good"))
 assert "no version" in call("delete_script_version", failed=True, version="good") and versions() == []
 assert "authorize = None" in call("sed_script", arguments=["-n", "$p"], timeout_seconds=5)
 assert "at most 262144" in call("write_script", failed=True, script="#" * 262145)
-status, _, body = post("/authorizer", {"caller": {"type": "agent", "template": "9f2c", "index": 2}, "path": "agents/list", "request": {}})
-assert (status, json.loads(body)["authorized"]) == (200, False)
+
+
+# The handler at work, and the queue.
+def ask(path="agents/list", door="/authorizer", **request):
+    return json.loads(post(door, {"caller": {"type": "agent", "template": "9f2c", "index": 2}, "path": path, "request": request})[2])
+
+
+call("write_script", script="""from switchboard import *
+def authorize(caller, path, request):
+    if path == "big":
+        held = bytearray(30 << 20)
+        for at in range(0, len(held), 4096): held[at] = 1
+        return Deny(str(sum(range(3000000))))
+    if path == "fail":
+        return request["absent"]
+    if path == "forward":
+        return Forward("bbbb", 1)
+    return Approve() if path == "agents/list" else Queue()
+""")
+question = {"caller": {"type": "client", "identity": {"issuer": "https://a", "subject": "b"}}, "request": {}, "timeout_seconds": 20}
+print(call("test_script", path="forward", **question), call("test_script", path="agents/list", **question), call("test_script", path="fail", **question))
+call("save_script_version", version="work", overwrite=False)
+print(call("set_handler", version="work", timeout_seconds=20))
+assert ask() == ask(door="/api/authorizer") == {"authorized": True}
+
+# The proxy makes the reader's role and names it. Here it is made by hand,
+# by the name the tool asks for.
+call("sql_query", failed=True, sql="select 1")
+psql = lambda sql: subprocess.run(["psql", "-h", "127.0.0.1", "-p", "81", "-U", "admin", "-c", sql], check=True, stdout=subprocess.DEVNULL)
+psql('create role reader login')
+named = re.search(r'role "([^"]+)" does not exist', call("sql_query", failed=True, sql="select 1")).group(1)
+psql('create role "%s"; grant "%s" to reader' % (named, named))
+
+answers = []
+asking = [threading.Thread(target=lambda path=path: answers.append((path, ask(path, text="hi")))) for path in ("queue", "fail", "forward")]
+for one in asking:
+    one.start()
+for attempt in range(200):
+    waiting = json.loads(call("sql_query", sql="select id, path, error from requests order by path"))["rows"]
+    if len(waiting) == 3:
+        break
+    time.sleep(0.1)
+for id, path, error in waiting:
+    print(id, path, error)
+assert [path for _, path, _ in waiting] == ["fail", "forward", "queue"]
+assert "KeyError" in waiting[0][2] and "could not be forwarded" in waiting[1][2] and waiting[2][2] is None
+print(call("approve_request", id=waiting[0][0]), call("deny_request", id=waiting[1][0], message="no"), call("deny_request", id=waiting[2][0]))
+assert "no request" in call("approve_request", failed=True, id=waiting[0][0])
+for one in asking:
+    one.join()
+assert sorted(answers, key=str) == [("fail", {"authorized": True}), ("forward", {"authorized": False, "message": "no"}), ("queue", {"authorized": False})], answers
+assert "CREATE TABLE requests" in call("sql_schema")
+
+# Many at once, each with much of its memory in use, and the agent's own tools beside them.
+answers = []
+began = time.time()
+asking = [threading.Thread(target=lambda: answers.append(ask("big"))) for _ in range(40)]
+for one in asking:
+    one.start()
+while any(one.is_alive() for one in asking):
+    call("test_script", path="big", **question)
+assert len(answers) == 40 and all(answer == {"authorized": False, "message": "4499998500000"} for answer in answers), answers
+print("40 at once, 4 at a time, in %.1f s" % (time.time() - began))
 print("EVERY TOOL ANSWERED")
