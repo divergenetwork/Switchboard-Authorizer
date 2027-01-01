@@ -198,6 +198,12 @@ eating.join()
 assert "failed" in call("awk_script", failed=True, arguments=['BEGIN { s = "x"; while (1) s = s s }'], timeout_seconds=30)
 assert ask() == {"authorized": True}
 
+# One after another.
+began = time.monotonic()
+for _ in range(200):
+    assert ask() == {"authorized": True}
+print("200 one after another, %.1f ms each" % ((time.monotonic() - began) * 5))
+
 # Many at once, each with much of its memory in use, and the agent's own tools beside them.
 answers = []
 began = time.time()
