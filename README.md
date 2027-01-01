@@ -49,7 +49,8 @@ What follows is for building and releasing the image.
 |---|---|
 | `src/line.rs` | a request, from either door to its answer: the slots, first come, first served |
 | `src/run.rs`, `src/confine.rs` | a script run, and what shuts it in: Landlock, seccomp and limits, each slot as an account of its own |
-| `python/` | the Python side: the `switchboard` module, and what runs a script |
+| `src/keep.rs` | the handler kept ready: one Python, started once and copied for each request |
+| `python/` | the Python side: the `switchboard` module, what runs a script, and what keeps one ready |
 | `src/queue.rs`, `src/query.rs` | the requests that wait, and the SQL they are read with |
 | `src/notify.rs` | telling the agent that they wait |
 | `src/peers.rs` | forwarding to another agent's |

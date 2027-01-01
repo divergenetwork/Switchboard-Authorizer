@@ -124,6 +124,7 @@ is `"template"`.
 - **It has Python's standard library and nothing else.** It cannot install packages, reach the network, read
   or write files, run a shell or another program, start a process or a thread, or use the agent's tools. So it
   decides by the request alone.
+- **Each request runs it anew**, from its first line: it remembers nothing of the request before.
 - **It may use** as much memory as the tool has, and up to 120 seconds, as the agent sets. Where the tool runs
   out of memory, the script that holds the most is ended, and its request waits for the agent.
 

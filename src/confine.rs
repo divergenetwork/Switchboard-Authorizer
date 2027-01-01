@@ -46,7 +46,6 @@
 //!    of the script has: [`launch`]'s caller then knows nothing of the
 //!    script is left running. Where the launcher is itself killed, the
 //!    script's first process ends with it, and [`end`] ends the rest.
-//!
 //! 8. **What keeps the handler ready starts scripts itself**, and runs
 //!    none of one: `python/keep.py`, an order that [keeps](Order::keeps).
 //!    It is shut in as a script is, but that it may start a process, and
