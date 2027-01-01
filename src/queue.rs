@@ -28,7 +28,45 @@ use crate::store::failed;
 
 /// Who waits for an answer, each by its request's id.
 #[derive(Default)]
-pub struct Queue(Mutex<HashMap<i64, oneshot::Sender<Answer>>>);
+pub struct Queue(Mutex<HashMap<i64, Caller>>);
+
+/// One who waits.
+struct Caller {
+    decided: oneshot::Sender<Answer>,
+    /// Whether a notification covered its request: see
+    /// [`notify`](crate::notify).
+    told: bool,
+}
+
+impl Queue {
+    /// How many wait, and which of them no notification covered.
+    pub async fn untold(&self) -> (usize, Vec<i64>) {
+        let waiting = self.0.lock().await;
+        (waiting.len(), waiting.iter().filter(|(_, caller)| !caller.told).map(|(id, _)| *id).collect())
+    }
+
+    /// A notification covered `ids`.
+    pub async fn told(&self, ids: &[i64]) {
+        let mut waiting = self.0.lock().await;
+        for id in ids {
+            if let Some(caller) = waiting.get_mut(id) {
+                caller.told = true;
+            }
+        }
+    }
+
+    /// A request that waits, with no database.
+    #[cfg(test)]
+    pub async fn put(&self, id: i64) {
+        self.0.lock().await.insert(id, Caller { decided: oneshot::channel().0, told: false });
+    }
+
+    /// It waits no longer.
+    #[cfg(test)]
+    pub async fn take(&self, id: i64) {
+        self.0.lock().await.remove(&id);
+    }
+}
 
 /// Text as the database can keep it.
 fn kept(text: &str) -> String {
@@ -90,8 +128,9 @@ impl Held {
     pub async fn queue(self, error: Option<String>) -> Result<Waiting, String> {
         let (decided, answer) = oneshot::channel();
         // First, so that none the agent is shown has nobody to answer.
-        self.state.queue.0.lock().await.insert(self.id, decided);
+        self.state.queue.0.lock().await.insert(self.id, Caller { decided, told: false });
         sqlx::query("update requests set queued_at = now(), error = $2 where id = $1").bind(self.id).bind(error.as_deref().map(kept)).execute(self.state.store.instance().await?).await.map_err(failed)?;
+        self.state.notifier.queued();
         Ok(Waiting { _held: self, answer })
     }
 }
@@ -110,5 +149,5 @@ pub async fn decide(state: &State, id: i64, answer: Answer) -> Result<(), String
         state.queue.0.lock().await.insert(id, waiting);
         return Err(why);
     }
-    waiting.send(answer).map_err(|_| format!("the caller of the request {id} left before this, and was told nothing"))
+    waiting.decided.send(answer).map_err(|_| format!("the caller of the request {id} left before this, and was told nothing"))
 }

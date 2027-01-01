@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::arguments::Arguments;
 use crate::line::Line;
+use crate::notify;
 use crate::state::{Own, Shared};
 
 /// The agent a registration says this tool is of. It is one agent's
@@ -27,7 +28,7 @@ fn agent(request: &Request) -> Result<key::Agent, String> {
 /// 1. Arguments that are not [`Arguments`] are `400`, with why.
 /// 2. A tool that is not one agent's own is `400`: see [`agent`].
 /// 3. A second registration is `409`, whatever it carries.
-/// 4. Otherwise `204`.
+/// 4. Otherwise `204`, and the agent is told of what is queued from here on.
 pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
     let arguments = Arguments::read(request.arguments.clone()).map_err(|why| (StatusCode::BAD_REQUEST, Json(json!({ "kind": "arguments", "error": why }))))?;
@@ -38,6 +39,7 @@ pub async fn register(State(state): State<Shared>, Json(request): Json<Request>)
         return Err((StatusCode::CONFLICT, Json(json!({ "kind": "registered", "error": "already registered, and it never changes" }))));
     }
     // Rule 4.
+    tokio::spawn(notify::work(state.clone(), state.notifier.woken()));
     Ok(StatusCode::NO_CONTENT)
 }
 

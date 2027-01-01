@@ -32,6 +32,7 @@ mod confine;
 mod filter;
 mod line;
 mod mcp;
+mod notify;
 mod peers;
 mod query;
 mod queue;

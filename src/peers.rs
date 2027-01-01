@@ -54,7 +54,7 @@ const FORWARDING: &str = "Forwarding a request for authorization, as this agent'
 #[derive(Default)]
 pub struct Peers {
     /// The civilization, over the connection kept.
-    civilization: Civilization,
+    pub civilization: Civilization,
     /// What a test answers in the civilization's place, where there is one.
     #[cfg(all(test, target_os = "linux"))]
     fake: Option<fake::Fake>,

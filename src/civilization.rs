@@ -33,6 +33,22 @@ impl Civilization {
         Ok(handle)
     }
 
+    /// Make a request once, on the connection kept or a new one: for one
+    /// that is not to reach anybody twice. Where it fails, the connection
+    /// is forgotten, and the next request dials.
+    pub async fn once<T, E, F, O>(&self, client: &Client, ask: F) -> Result<T, String>
+    where
+        E: Display,
+        F: FnOnce(Handle) -> O,
+        O: Future<Output = Result<T, E>>,
+    {
+        let answer = ask(self.handle(client).await?).await;
+        if answer.is_err() {
+            *self.handle.lock().await = None;
+        }
+        answer.map_err(|error| format!("the civilization could not be asked: {error}"))
+    }
+
     /// Open a request on the civilization: `open`, handed the connection.
     /// The rules:
     ///
