@@ -10,7 +10,7 @@
     "type": "object",
     "properties": {
       "concurrency": {
-        "description": "How many requests the script is run on at a time, each in up to 64 MiB\nof memory. The others wait, and are taken in the order they came.",
+        "description": "How many requests the script is run on at a time. The others\nwait, and are taken in the order they came.",
         "type": "integer",
         "format": "uint32",
         "minimum": 1,
@@ -51,7 +51,7 @@ runs, and every request waits for the agent.
    {
      "image": {"digest": "sha256:<this image's digest>",
                "references": [{"registry": "registry.diverge.network", "name": "diverge/switchboard-authorizer"}]},
-     "extra_memory": 201326592,
+     "extra_memory": 0,
      "extra_disk": 0,
      "arguments": {"concurrency": 4},
      "authorizer": "admin"
@@ -70,8 +70,8 @@ runs, and every request waits for the agent.
 
 - **`concurrency`** is how many requests the script is run on at a time, from 1 to 64. The others wait their
   turn, in the order they came. A request that waits for the agent, or for another agent, takes up none of it.
-- **`extra_memory`** is to be 67108864 bytes (64 MiB) for each of `concurrency` after the first: 201326592
-  for 4.
+- **`extra_memory`** is what scripts have beyond the tool's own 160 MiB, in bytes. They share it all, and none
+  has a limit of its own. Give more for scripts that hold much at once, or for a `concurrency` over 8.
 - **`authorizer`** is what this tool itself may do: see [What it is allowed to do](#what-it-is-allowed-to-do).
 - **Administrators are not asked about.** Whatever they ask for is served.
 - **Do not have it decide for the agent that operates it**, unless its script approves what that agent needs.
@@ -124,7 +124,8 @@ is `"template"`.
 - **It has Python's standard library and nothing else.** It cannot install packages, reach the network, read
   or write files, run a shell or another program, start a process or a thread, or use the agent's tools. So it
   decides by the request alone.
-- **It may use** 64 MiB of memory, Python's own included, and up to 120 seconds, as the agent sets.
+- **It may use** as much memory as the tool has, and up to 120 seconds, as the agent sets. Where the tool runs
+  out of memory, the script that holds the most is ended, and its request waits for the agent.
 
 **Some requests can give everything away.** Have the script read the body of these, or leave them to the agent:
 
@@ -225,7 +226,7 @@ told that no answer came, and may ask again.
 | an error that the script could not be confined | the provider's kernel has no Landlock | run the tool on a provider that has it |
 | requests wait, and the agent is never told | the tool's `authorizer` refuses `agents/message` | allow it, in a new template |
 | every forward fails | the other agent does not have this same image, or the tool's `authorizer` refuses it | read the `error` of the request, which says which |
-| scripts fail only when several requests come at once | too little `extra_memory` for `concurrency` | add 64 MiB for each after the first |
+| an error that the script was killed | the tool ran out of memory | more `extra_memory`, or a lower `concurrency`, in a new template |
 | a request still waits, and its caller is gone | the tool is not told when a caller gives up | approve or deny it: nothing comes of it |
 
 An administrator is never locked out by it, and can always give an account another authorizer.

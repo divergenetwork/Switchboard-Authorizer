@@ -16,8 +16,8 @@ pub const MOST: u32 = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Arguments {
-    /// How many requests the script is run on at a time, each in up to 64 MiB
-    /// of memory. The others wait, and are taken in the order they came.
+    /// How many requests the script is run on at a time. The others
+    /// wait, and are taken in the order they came.
     #[schemars(range(min = 1, max = 64))]
     pub concurrency: u32,
 }

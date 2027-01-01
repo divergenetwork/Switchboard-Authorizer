@@ -115,7 +115,6 @@ impl Program {
             account: (0, 0),
             read: self.libraries().iter().map(PathBuf::from).collect(),
             execute: vec![program, run::loader()],
-            memory: run::MEMORY,
         }
     }
 }
@@ -372,7 +371,6 @@ mod confined {
         assert!(limited(Program::Sed, &[":a;ba"]).await.contains("time limit"));
         assert!(limited(Program::Awk, &["BEGIN { while (1); }"]).await.contains("time limit"));
         assert!(limited(Program::Awk, &["BEGIN { while (1) print \"x\" }"]).await.contains("is over"));
-        assert!(run(&Runner::default(), Program::Awk, TEXT, &list(&["BEGIN { s = \"x\"; while (1) s = s s }"]), 30).await.expect_err("memory").contains("failed"));
         assert!(run(&Runner::default(), Program::Sed, TEXT, &[], 0).await.is_err());
         assert!(run(&Runner::default(), Program::Sed, TEXT, &list(&["p\0"]), 1).await.expect_err("null").contains("null"));
     }

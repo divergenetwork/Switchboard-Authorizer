@@ -43,8 +43,9 @@ const TAIL: usize = 20_000;
 /// How large what is written as an answer may be, in bytes.
 const ANSWER: u64 = 1024 * 1024;
 
-/// How much memory a script may have, in bytes, Python's own included.
-pub const MEMORY: u64 = 64 * 1024 * 1024;
+/// The exit code of a script the kernel ended, as it does where the
+/// container's memory runs out: 128 and the signal's number.
+pub const KILLED: i32 = 137;
 
 /// The account of the first lane, by its user and its group, which are one
 /// number. Each other lane's is the next: rule 5.
@@ -186,7 +187,6 @@ async fn ordered() -> Result<Order, String> {
         account: (ACCOUNT, ACCOUNT),
         read: ["/usr/lib", "/lib", LIBRARY, "/dev/urandom", "/dev/random", "/dev/zero"].iter().map(PathBuf::from).collect(),
         execute: vec![python, loader()],
-        memory: MEMORY,
     })
 }
 
@@ -331,6 +331,7 @@ impl Runner {
                 },
                 // A relay that is none is read here, and not by the script.
                 Ok(_) => format!("what the script decided could not be read: {unread}"),
+                Err(_) if code == KILLED => "the script was killed, as happens where the tool runs out of memory".to_string(),
                 Err(_) => format!("the script ended without deciding, with the exit code {code}"),
             }),
         };
@@ -413,8 +414,8 @@ mod confined {
             ("import os\nos._exit(3)\n", "exit code 3"),
             ("import requests\n", "ModuleNotFoundError"),
             ("def authorize(*asked):\n    return '\\ud800'\n", "is to return"),
-            ("def authorize(*asked):\n    return bytearray(1 << 30)\n", "MemoryError"),
-            ("def authorize(*asked):\n    held = []\n    while True:\n        held.append('x' * 100000 + str(len(held)))\n", "MemoryError"),
+            ("def authorize(*asked):\n    return bytearray(1 << 60)\n", "MemoryError"),
+            ("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", "out of memory"),
         ] {
             let said = asked(script).await;
             assert!(said.get("decision").is_none() && said["error"].as_str().is_some_and(|error| error.contains(why)), "{script}: {said}");

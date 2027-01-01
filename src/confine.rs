@@ -38,8 +38,9 @@
 //! 6. **Only the kernel it needs.** seccomp refuses what makes a
 //!    namespace or a mount, what reads another process, what loads a
 //!    program into the kernel, and what keeps memory or messages that
-//!    are not counted as the script's. What memory it may have is the
-//!    order's to say.
+//!    are not counted as the script's. Its memory has no limit but the
+//!    container's: where that runs out, the kernel ends the script, and
+//!    not the program.
 //! 7. **It ends when the launcher is told to end it**, or when the
 //!    launcher is gone, and the launcher ends only once every process
 //!    of the script has: [`launch`]'s caller then knows nothing of the
@@ -76,8 +77,6 @@ pub struct Order {
     pub read: Vec<PathBuf>,
     /// What it may run, and read: files.
     pub execute: Vec<PathBuf>,
-    /// How much memory it may have, in bytes.
-    pub memory: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -426,7 +425,6 @@ mod linux {
         setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(failed("the limits could not be set"))?;
         setrlimit(Resource::RLIMIT_FSIZE, 0, 0).map_err(failed("the limits could not be set"))?;
         setrlimit(Resource::RLIMIT_NOFILE, OPEN, OPEN).map_err(failed("the limits could not be set"))?;
-        setrlimit(Resource::RLIMIT_AS, order.memory, order.memory).map_err(failed("the limits could not be set"))?;
         std::env::set_current_dir(&order.directory).map_err(|error| format!("{} could not be entered: {error}", order.directory.display()))?;
         // Rule 4: nothing is gained by running a program, from here on.
         set_no_new_privs().map_err(failed("new privileges could not be refused"))?;

@@ -313,7 +313,7 @@ mod confined {
             ("print('saw', path); return request['absent']", 30, &["KeyError: 'absent'", "line 4, in authorize", "It printed:\nsaw agents/message"]),
             ("return True", 30, &["returned True"]),
             ("print('begun'); time.sleep(60)", 1, &["time limit, 1 seconds", "begun"]),
-            ("return bytearray(1 << 30)", 30, &["MemoryError"]),
+            ("return bytearray(1 << 60)", 30, &["MemoryError"]),
             ("os._exit(3)", 30, &["exit code 3"]),
             ("return Forward('a', 1, ['no id!'])", 30, &["could not be read"]),
             ("return Forward('aaaa', 0)", 30, &["this agent itself"]),
