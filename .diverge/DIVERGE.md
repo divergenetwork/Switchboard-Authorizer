@@ -82,10 +82,10 @@ A new script returns `Queue()` for everything.
 | tool | what it does |
 |---|---|
 | `read_script` | reads the script, or some of its lines |
-| `search_script` | finds lines by a regular expression |
 | `write_script` | replaces the whole script |
 | `edit_script` | replaces exact text in it |
-| `splice_script` | inserts, removes or replaces lines by number |
+| `grep_script` | runs GNU `grep` on it |
+| `sed_script`, `awk_script` | run GNU `sed` or `awk` on it, to see what that prints or to make it the script |
 | `list_script_versions` | lists the versions of the script |
 | `restore_script_version` | goes back to one |
 | `test_script` | runs the script on a request the agent makes up, for 60 seconds at most |
@@ -98,6 +98,9 @@ A change that is not valid Python is refused, and the script stays as it was. A 
 It has Python's standard library and nothing else. It cannot install packages, reach the network, read or
 write files, run a shell or another program, start a process or a thread, or use the agent's tools. It may
 use 64 MiB of memory, Python's own included.
+
+`grep`, `sed` and `awk` are shut in the same way, and see only the script. They are run without a shell, and
+`sed` and `awk` in their own sandbox mode as well, so neither runs commands or opens files.
 
 ## What it keeps
 
