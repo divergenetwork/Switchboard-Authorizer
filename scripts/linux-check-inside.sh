@@ -20,5 +20,5 @@ cargo build --locked
 export SWITCHBOARD_TEST_LAUNCHER=/target/debug/switchboard-authorizer
 # One at a time: every script is of one account, and starting one ends
 # whatever is of it.
-cargo test --locked "$@" -- --test-threads=1
+cargo test --locked "$@" -- --test-threads=1 --nocapture
 echo "LINUX CHECK OK"

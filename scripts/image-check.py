@@ -57,7 +57,7 @@ assert post("/api/anything", {})[0] == 404
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
 rpc("notifications/initialized", {}, None)
 tools = rpc("tools/list", {})["tools"]
-assert len(tools) == 8
+assert len(tools) == 9
 print("tools/list is %d bytes" % len(json.dumps(tools)))
 
 print(call("read_script"))
@@ -69,12 +69,21 @@ print(call("edit_script", edits=[
 said = test()
 assert (said["decision"], said["message"], said["output"]) == ("deny", "No deleting.", "a deletion\n"), said
 assert test(path="agents/list")["decision"] == "queue"
-print(call("splice_script", version=1, start_line=5, text="    if path == \"agents/list\":\n        return Approve()"))
+add = ["4a\\\n    if path == \"agents/list\":\\\n        return Approve()"]
+shown = call("sed_script", arguments=add, timeout_seconds=5)
+assert shown.count("\n") == 10 and "return Approve()" in shown and call("read_script").startswith("Version 1."), shown
+print(call("sed_script", arguments=add, save=True, version=1, timeout_seconds=5))
 assert test(path="agents/list")["decision"] == "approve"
-assert "not 1" in call("splice_script", failed=True, version=1, start_line=5, delete_lines=1)
+assert "not 1" in call("sed_script", failed=True, arguments=["5d"], save=True, version=1, timeout_seconds=5)
 print(call("edit_script", failed=True, edits=[{"old_text": "    return Queue()", "new_text": "return Queue("}]))
 assert "at version 2" in call("write_script", failed=True, script=call("read_script") and "\r\n".join(line.split("\t", 1)[1] for line in call("read_script").splitlines()[1:]) + "\r\n")
-print(call("search_script", pattern="return \\w+\\(", context=1))
+print(call("grep_script", arguments=["-nP", "return (?!Queue)\\w+\\("], timeout_seconds=5))
+print(call("awk_script", arguments=["/return/ { n++ } END { print n, \"returns\" }"], timeout_seconds=5))
+assert "printed nothing" in call("sed_script", failed=True, arguments=["-n", "/absent/p"], save=True, timeout_seconds=5)
+assert "would not be Python" in call("awk_script", failed=True, arguments=["{ print $1 }"], save=True, timeout_seconds=5)
+assert "changes nothing" in call("sed_script", failed=True, arguments=["s/absent/x/"], save=True, timeout_seconds=5)
+print(call("sed_script", failed=True, arguments=["1e id"], timeout_seconds=5))
+print(call("awk_script", failed=True, arguments=["BEGIN { system(\"id\") }"], timeout_seconds=5))
 assert [version["version"] for version in call("list_script_versions")["versions"]] == [2, 1, 0]
 assert call("restore_script_version", version=0).startswith("Version 3.")
 assert test(path="agents/list")["decision"] == "queue" and test(path="agents/list", version=2)["decision"] == "approve"
