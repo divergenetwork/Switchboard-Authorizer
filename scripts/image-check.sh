@@ -37,8 +37,8 @@ until $podman exec switchboard-check-postgres /usr/libexec/postgresql18/pg_isrea
     sleep 1
 done
 memory=$(sed -n 's/.*"memory": \([0-9]*\).*/\1/p' "$root/.diverge/DIVERGE.md")
-# For the four slots it is given, as the document says.
-memory=$((memory + 3 * 67108864))
+# And some more, since the scripts tried hold much.
+memory=$((memory + 201326592))
 $podman run --detach --name switchboard-check-tool --network container:switchboard-check-postgres --pids-limit 300 --memory "$memory" localhost/switchboard-check-image > /dev/null
 $podman run --rm --network container:switchboard-check-postgres --volume "$root/scripts:/check:ro" switchboard-check python3 -B /check/image-check.py
 echo "The most memory it took: $($podman exec switchboard-check-tool cat /sys/fs/cgroup/memory.peak) of $memory bytes; now $($podman exec switchboard-check-tool grep -E '^anon ' /sys/fs/cgroup/memory.stat)."

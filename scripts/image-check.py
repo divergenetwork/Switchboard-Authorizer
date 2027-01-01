@@ -142,6 +142,9 @@ def authorize(caller, path, request):
         held = bytearray(30 << 20)
         for at in range(0, len(held), 4096): held[at] = 1
         return Deny(str(sum(range(3000000))))
+    if path == "eat":
+        held = []
+        while True: held.append(bytearray(b"x" * 1000000))
     if path == "fail":
         return request["absent"]
     if path == "forward":
@@ -181,6 +184,19 @@ for one in asking:
     one.join()
 assert sorted(answers, key=str) == [("fail", {"authorized": True}), ("forward", {"authorized": False, "message": "no"}), ("queue", {"authorized": False})], answers
 assert "CREATE TABLE requests" in call("sql_schema")
+
+# One that takes all the memory there is: it is ended, and the tool is not.
+assert "out of memory" in str(call("test_script", path="eat", **question))
+eating = threading.Thread(target=lambda: answers.append(ask("eat")))
+eating.start()
+while not (waiting := json.loads(call("sql_query", sql="select id, error from requests"))["rows"]):
+    time.sleep(0.1)
+print(waiting)
+assert "out of memory" in waiting[0][1]
+call("deny_request", id=waiting[0][0])
+eating.join()
+assert "failed" in call("awk_script", failed=True, arguments=['BEGIN { s = "x"; while (1) s = s s }'], timeout_seconds=30)
+assert ask() == {"authorized": True}
 
 # Many at once, each with much of its memory in use, and the agent's own tools beside them.
 answers = []
