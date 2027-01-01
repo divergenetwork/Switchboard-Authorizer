@@ -1,5 +1,5 @@
-//! What is kept, in the tool's database: the active script, and the
-//! versions its agent saved.
+//! What is kept, in the tool's database: the draft, the versions its
+//! agent saved, and which of them is the handler.
 //!
 //! The proxy beside the program serves it Postgres on the loopback, in
 //! three scopes. One is used here: **`Instance`**, this tool's alone,
@@ -7,8 +7,8 @@
 //!
 //! The rules:
 //!
-//! 1. **There is one active script.** Until one is written it is
-//!    [`STARTER`], which is kept in no row.
+//! 1. **There is one draft**, the script its agent works on. Until one is
+//!    written it is [`STARTER`], which is kept in no row.
 //! 2. **A version is a copy of a script, under a name** no other has. It
 //!    changes only where it is overwritten.
 //! 3. **Saving says whether it overwrites, and is held to it**: a name
@@ -16,6 +16,9 @@
 //!    overwritten. Each is one statement, so of two made at once for one
 //!    name, one is done.
 //! 4. **At most [`MOST`] versions are kept.**
+//! 5. **The handler is a version, or there is none.** For as long as a
+//!    version is the handler, it is neither overwritten nor deleted: what
+//!    handles requests changes by choosing another, and by nothing else.
 
 use chrono::{DateTime, Utc};
 use diverge_sdk::container_proxy::inside::{Client, Scope};
@@ -35,11 +38,15 @@ const NAME: usize = 100;
 /// How many times making the tables is tried.
 const ENSURED: u32 = 3;
 
-/// The active script, in the one row there may be: rule 1.
-const ACTIVE: &str = "create table if not exists active (one boolean primary key default true check (one), script text not null)";
+/// The draft, in the one row there may be: rule 1.
+const DRAFT: &str = "create table if not exists draft (one boolean primary key default true check (one), script text not null)";
 
 /// The versions: rule 2.
 const SAVED: &str = "create table if not exists saved (version text primary key, script text not null, saved_at timestamptz not null default now())";
+
+/// Which version is the handler, in the one row there may be: rule 5. The
+/// database itself lets no version go that is named here.
+const HANDLER: &str = "create table if not exists handler (one boolean primary key default true check (one), version text not null references saved (version))";
 
 /// A version, without its text.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -50,8 +57,10 @@ pub struct Listed {
     pub saved_at: DateTime<Utc>,
     /// How large it is.
     pub bytes: i64,
-    /// Whether the active script is the same as it.
-    pub same_as_active: bool,
+    /// Whether the draft is the same as it.
+    pub same_as_draft: bool,
+    /// Whether it is the handler.
+    pub handler: bool,
 }
 
 /// What a database's failure says.
@@ -94,7 +103,7 @@ impl Store {
             .get_or_try_init(|| async {
                 let url = self.at.clone().unwrap_or_else(|| Client::default().postgres_url(Scope::Instance));
                 let pool = PgPoolOptions::new().max_connections(4).connect(&url).await?;
-                for table in [ACTIVE, SAVED] {
+                for table in [DRAFT, SAVED, HANDLER] {
                     let mut attempt = 1;
                     loop {
                         match sqlx::query(table).execute(&pool).await {
@@ -110,15 +119,15 @@ impl Store {
             .map_err(failed)
     }
 
-    /// The active script: rule 1.
-    pub async fn active(&self) -> Result<String, String> {
-        let kept: Option<String> = sqlx::query_scalar("select script from active").fetch_optional(self.instance().await?).await.map_err(failed)?;
+    /// The draft: rule 1.
+    pub async fn draft(&self) -> Result<String, String> {
+        let kept: Option<String> = sqlx::query_scalar("select script from draft").fetch_optional(self.instance().await?).await.map_err(failed)?;
         Ok(kept.unwrap_or_else(|| STARTER.to_string()))
     }
 
-    /// Make `script` the active one.
-    pub async fn activate(&self, script: &str) -> Result<(), String> {
-        sqlx::query("insert into active (script) values ($1) on conflict (one) do update set script = excluded.script").bind(script).execute(self.instance().await?).await.map_err(failed)?;
+    /// Make `script` the draft.
+    pub async fn redraft(&self, script: &str) -> Result<(), String> {
+        sqlx::query("insert into draft (script) values ($1) on conflict (one) do update set script = excluded.script").bind(script).execute(self.instance().await?).await.map_err(failed)?;
         Ok(())
     }
 
@@ -127,14 +136,15 @@ impl Store {
         named(version)?;
         let instance = self.instance().await?;
         let statement = match overwrite {
-            true => "update saved set script = $2, saved_at = now() where version = $1 and $3 > 0",
+            true => "update saved set script = $2, saved_at = now() where version = $1 and $3 > 0 and not exists (select from handler where handler.version = $1)",
             false => "insert into saved (version, script) select $1, $2 where (select count(*) from saved) < $3 on conflict do nothing",
         };
         if sqlx::query(statement).bind(version).bind(script).bind(MOST).execute(instance).await.map_err(failed)?.rows_affected() == 1 {
             return Ok(());
         }
         Err(match (overwrite, self.load(version).await?) {
-            (true, _) => format!("there is no version {version:?} to overwrite. Nothing was saved"),
+            (true, Some(_)) => format!("the version {version:?} is the handler, and is not overwritten while it is: save under another name, and make that the handler with `set_handler`. Nothing was saved"),
+            (true, None) => format!("there is no version {version:?} to overwrite. Nothing was saved"),
             (false, Some(_)) => format!("there is a version {version:?} already, and `overwrite` is false. Nothing was saved"),
             (false, None) => format!("there are {MOST} versions, which is the most: delete one first. Nothing was saved"),
         })
@@ -151,19 +161,45 @@ impl Store {
         self.load(version).await?.ok_or_else(|| absent(version))
     }
 
-    /// Delete `version`.
+    /// Delete `version`: rule 5.
     pub async fn delete(&self, version: &str) -> Result<(), String> {
         named(version)?;
-        match sqlx::query("delete from saved where version = $1").bind(version).execute(self.instance().await?).await.map_err(failed)?.rows_affected() {
-            0 => Err(absent(version)),
-            _ => Ok(()),
+        let deleted = sqlx::query("delete from saved where version = $1 and not exists (select from handler where handler.version = $1)").bind(version).execute(self.instance().await?).await.map_err(failed)?;
+        if deleted.rows_affected() == 1 {
+            return Ok(());
         }
+        Err(match self.load(version).await? {
+            Some(_) => format!("the version {version:?} is the handler, and is not deleted while it is: use `set_handler` or `clear_handler` first"),
+            None => absent(version),
+        })
+    }
+
+    /// Which version is the handler, if one is.
+    async fn handler(&self) -> Result<Option<String>, String> {
+        sqlx::query_scalar("select version from handler").fetch_optional(self.instance().await?).await.map_err(failed)
+    }
+
+    /// Make `version` the handler, and answer which one was.
+    pub async fn handle(&self, version: &str) -> Result<Option<String>, String> {
+        named(version)?;
+        let before = self.handler().await?;
+        let set = sqlx::query("insert into handler (version) select version from saved where version = $1 on conflict (one) do update set version = excluded.version").bind(version).execute(self.instance().await?).await.map_err(failed)?;
+        match set.rows_affected() {
+            0 => Err(absent(version)),
+            _ => Ok(before),
+        }
+    }
+
+    /// Leave no handler, and answer which version was.
+    pub async fn unhandle(&self) -> Result<String, String> {
+        let was: Option<String> = sqlx::query_scalar("delete from handler returning version").fetch_optional(self.instance().await?).await.map_err(failed)?;
+        was.ok_or_else(|| "there is no handler".to_string())
     }
 
     /// Every version, the last saved first.
     pub async fn list(&self) -> Result<Vec<Listed>, String> {
-        let rows = sqlx::query("select version, saved_at, octet_length(script)::bigint as bytes, script = coalesce((select script from active), $1) as same from saved order by saved_at desc, version").bind(STARTER).fetch_all(self.instance().await?).await.map_err(failed)?;
-        rows.iter().map(|row| Ok(Listed { version: row.try_get("version").map_err(failed)?, saved_at: row.try_get("saved_at").map_err(failed)?, bytes: row.try_get("bytes").map_err(failed)?, same_as_active: row.try_get("same").map_err(failed)? })).collect()
+        let rows = sqlx::query("select version, saved_at, octet_length(script)::bigint as bytes, script = coalesce((select script from draft), $1) as same, exists (select from handler where handler.version = saved.version) as handler from saved order by saved_at desc, version").bind(STARTER).fetch_all(self.instance().await?).await.map_err(failed)?;
+        rows.iter().map(|row| Ok(Listed { version: row.try_get("version").map_err(failed)?, saved_at: row.try_get("saved_at").map_err(failed)?, bytes: row.try_get("bytes").map_err(failed)?, same_as_draft: row.try_get("same").map_err(failed)?, handler: row.try_get("handler").map_err(failed)? })).collect()
     }
 }
 
@@ -196,13 +232,13 @@ mod tests {
         let Some(url) = fresh("store").await else { return };
         let store = Store::at(url.clone());
         // Rule 1.
-        assert_eq!(store.active().await.as_deref(), Ok(STARTER));
+        assert_eq!(store.draft().await.as_deref(), Ok(STARTER));
         assert_eq!(store.save("first", STARTER, false).await, Ok(()));
-        assert!(store.list().await.expect("listed")[0].same_as_active);
-        store.activate("é = 1\n").await.expect("kept");
-        store.activate("é = 2\n").await.expect("kept");
+        assert!(store.list().await.expect("listed")[0].same_as_draft);
+        store.redraft("é = 1\n").await.expect("kept");
+        store.redraft("é = 2\n").await.expect("kept");
         // Rule 2.
-        assert_eq!((store.active().await.as_deref(), store.saved("first").await.as_deref()), (Ok("é = 2\n"), Ok(STARTER)));
+        assert_eq!((store.draft().await.as_deref(), store.saved("first").await.as_deref()), (Ok("é = 2\n"), Ok(STARTER)));
         // Rule 3, all four.
         assert!(store.save("first", "x", false).await.expect_err("there").contains("already"));
         assert!(store.save("second", "x", true).await.expect_err("not there").contains("to overwrite"));
@@ -213,13 +249,13 @@ mod tests {
         assert_eq!([&one, &other].iter().filter(|saved| saved.is_ok()).count(), 1, "{one:?} {other:?}");
         // Another start finds the same.
         let store = Store::at(url);
-        assert_eq!((store.active().await.as_deref(), store.saved("first").await.as_deref()), (Ok("é = 2\n"), Ok("é = 2\n")));
+        assert_eq!((store.draft().await.as_deref(), store.saved("first").await.as_deref()), (Ok("é = 2\n"), Ok("é = 2\n")));
         let listed = store.list().await.expect("listed");
-        assert_eq!(listed.iter().map(|one| (one.version.as_str(), one.same_as_active)).collect::<Vec<_>>(), [("second", false), ("first", true)]);
+        assert_eq!(listed.iter().map(|one| (one.version.as_str(), one.same_as_draft)).collect::<Vec<_>>(), [("second", false), ("first", true)]);
         assert_eq!(listed[1].bytes, 7);
         assert_eq!(store.delete("second").await, Ok(()));
         assert!(store.delete("second").await.expect_err("gone").contains("no version"));
-        assert_eq!(store.active().await.as_deref(), Ok("é = 2\n"));
+        assert_eq!(store.draft().await.as_deref(), Ok("é = 2\n"));
         // Rule 4.
         for number in 1..MOST {
             assert_eq!(store.save(&format!("{number}"), "x", false).await, Ok(()));
@@ -230,5 +266,36 @@ mod tests {
         store.delete("1").await.expect("deleted");
         assert_eq!(store.save("more", "x", false).await, Ok(()));
         assert_eq!(store.list().await.expect("listed").len() as i64, MOST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_handler_is_held() {
+        let Some(url) = fresh("handler").await else { return };
+        let store = Store::at(url.clone());
+        assert!(store.handle("v1").await.expect_err("not there").contains("no version"));
+        assert!(store.unhandle().await.is_err());
+        for version in ["v1", "v2"] {
+            store.save(version, version, false).await.expect("saved");
+        }
+        assert_eq!(store.handle("v1").await, Ok(None));
+        // Neither overwritten nor deleted, here or at another start.
+        let store = Store::at(url);
+        assert!(store.save("v1", "x", true).await.expect_err("held").contains("is the handler"));
+        assert!(store.save("v1", "x", false).await.expect_err("there").contains("already"));
+        assert!(store.delete("v1").await.expect_err("held").contains("is the handler"));
+        assert_eq!(store.saved("v1").await.as_deref(), Ok("v1"));
+        // The database holds it by itself.
+        assert!(sqlx::query("delete from saved").execute(store.instance().await.expect("the database")).await.is_err());
+        // One that is not there takes nobody's place.
+        assert!(store.handle("v3").await.is_err());
+        let handlers = async || store.list().await.expect("listed").into_iter().filter(|one| one.handler).map(|one| one.version).collect::<Vec<_>>();
+        assert_eq!(handlers().await, ["v1"]);
+        // Another in its place, and it is let go.
+        assert_eq!((store.handle("v2").await, store.handle("v2").await), (Ok(Some("v1".to_string())), Ok(Some("v2".to_string()))));
+        assert_eq!(handlers().await, ["v2"]);
+        assert_eq!((store.save("v1", "x", true).await, store.delete("v1").await), (Ok(()), Ok(())));
+        assert!(store.delete("v2").await.is_err());
+        assert_eq!(store.unhandle().await.as_deref(), Ok("v2"));
+        assert_eq!((handlers().await.len(), store.delete("v2").await), (0, Ok(())));
     }
 }

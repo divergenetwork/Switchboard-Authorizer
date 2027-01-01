@@ -173,7 +173,7 @@ fn differences(old: &[&str], new: &[&str]) -> Vec<(Range<usize>, Range<usize>)> 
 /// `new`, and the lines around them by theirs in `new`.
 pub fn changed(old: &str, new: &str) -> String {
     let (old, new) = (lines(old), lines(new));
-    let mut shown = format!("The active script has {} lines now.\n", new.len());
+    let mut shown = format!("The draft has {} lines now.\n", new.len());
     let mut show = |mark: char, lines: &[&str], range: Range<usize>| {
         for (at, line) in range.clone().zip(&lines[range]) {
             let _ = writeln!(shown, "{mark}{}\t{}", at + 1, line.trim_end_matches('\n'));
@@ -299,11 +299,11 @@ mod tests {
     fn what_changed_is_shown() {
         let old: String = (1..=20).map(|line| format!("{line}\n")).collect();
         let new = made(&old, json!([delete(2, 2), replace(15, 15, "x\ny")])).expect("edited");
-        assert_eq!(changed(&old, &new), "The active script has 20 lines now.\n 1\t1\n-2\t2\n 2\t3\n 3\t4\n 4\t5\n 11\t12\n 12\t13\n 13\t14\n-15\t15\n+14\tx\n+15\ty\n 16\t16\n 17\t17\n 18\t18\n");
+        assert_eq!(changed(&old, &new), "The draft has 20 lines now.\n 1\t1\n-2\t2\n 2\t3\n 3\t4\n 4\t5\n 11\t12\n 12\t13\n 13\t14\n-15\t15\n+14\tx\n+15\ty\n 16\t16\n 17\t17\n 18\t18\n");
         // Near one another, what is between them is shown once.
-        assert_eq!(changed("1\n2\n3\n4\n", "a\n2\n3\nb\n"), "The active script has 4 lines now.\n-1\t1\n+1\ta\n 2\t2\n 3\t3\n-4\t4\n+4\tb\n");
-        assert_eq!(changed("a\n", ""), "The active script has 0 lines now.\n-1\ta\n");
-        assert_eq!(changed("", "a"), "The active script has 1 lines now.\n+1\ta\n");
+        assert_eq!(changed("1\n2\n3\n4\n", "a\n2\n3\nb\n"), "The draft has 4 lines now.\n-1\t1\n+1\ta\n 2\t2\n 3\t3\n-4\t4\n+4\tb\n");
+        assert_eq!(changed("a\n", ""), "The draft has 0 lines now.\n-1\ta\n");
+        assert_eq!(changed("", "a"), "The draft has 1 lines now.\n+1\ta\n");
     }
 
     #[test]

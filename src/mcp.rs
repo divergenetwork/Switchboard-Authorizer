@@ -23,7 +23,7 @@ use crate::script::{self, Edit};
 use crate::state::{Shared, State};
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 10] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version"];
+const NAMES: [&str; 12] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version", "set_handler", "clear_handler"];
 
 /// `read_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -65,7 +65,8 @@ struct Save {
     overwrite: bool,
 }
 
-/// `load_script_version`'s and `delete_script_version`'s parameters.
+/// The parameters of `load_script_version`, `delete_script_version` and
+/// `set_handler`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Named {
@@ -81,19 +82,21 @@ struct Nothing {}
 /// Every tool, as `tools/list` states them.
 fn all() -> Vec<Tool> {
     vec![
-        tool::<Read>("read_script", "Read your active script, or a range of its lines, as it is: with no line numbers. `grep_script` with `[\"-n\", \"\"]` shows them."),
+        tool::<Read>("read_script", "Read your draft, or a range of its lines, as it is: with no line numbers. `grep_script` with `[\"-n\", \"\"]` shows them."),
         tool::<Write>(
             "write_script",
-            "Replace your whole active script. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. It is not asked about requests yet: every one is refused. A change that is not valid Python is refused.",
+            "Replace your whole draft, the script you work on. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. A change that is not valid Python is refused.",
         ),
-        tool::<Edits>("edit_script", "Replace, insert and delete lines of your active script by their numbers. All of the edits are made, or none. Answers what changed."),
-        tool::<Grep>("grep_script", "Run GNU grep on your active script: `[\"-n\", \"\"]` shows every line with its number. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
-        tool::<Rewrite>("sed_script", "Run GNU sed on your active script, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
-        tool::<Rewrite>("awk_script", "Run GNU awk on your active script, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
-        tool::<Nothing>("list_script_versions", "List the versions you saved, the last saved first, and whether each is the same as the active script."),
-        tool::<Save>("save_script_version", "Save a copy of your active script as a version. Nothing is saved by itself: save before a change you may want to undo. At most 100 are kept."),
-        tool::<Named>("load_script_version", "Replace your active script with a version you saved. What the active script was is lost, unless it is saved."),
-        tool::<Named>("delete_script_version", "Delete a version you saved. The active script stays as it is."),
+        tool::<Edits>("edit_script", "Replace, insert and delete lines of your draft by their numbers. All of the edits are made, or none. Answers what changed."),
+        tool::<Grep>("grep_script", "Run GNU grep on your draft: `[\"-n\", \"\"]` shows every line with its number. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("sed_script", "Run GNU sed on your draft, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("awk_script", "Run GNU awk on your draft, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Nothing>("list_script_versions", "List the versions you saved, the last saved first, and which is the handler, and whether each is the same as your draft."),
+        tool::<Save>("save_script_version", "Save a copy of your draft as a version. The handler cannot be overwritten. Nothing is saved by itself: save before a change you may want to undo. At most 100 are kept."),
+        tool::<Named>("load_script_version", "Replace your draft with a version you saved. What the draft was is lost, unless it is saved."),
+        tool::<Named>("delete_script_version", "Delete a version you saved. The draft stays as it is. The handler cannot be deleted."),
+        tool::<Named>("set_handler", "Make a version you saved the handler: the script that decides requests. While it is, it cannot be overwritten or deleted, so to change what decides, save another version and make that the handler. Requests are not handled yet: every one is refused, whatever the handler."),
+        tool::<Nothing>("clear_handler", "Leave no handler. Every request is refused while there is none."),
     ]
 }
 
@@ -108,14 +111,14 @@ fn parameters<P: DeserializeOwned>(arguments: JsonObject) -> Result<P, String> {
     serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("the parameters are not what this tool takes: {error}"))
 }
 
-/// Make `script` the active one in place of `now`, and say what changed.
+/// Make `script` the draft in place of `now`, and say what changed.
 async fn keep(state: &State, now: &str, script: &str) -> Result<String, String> {
     script::fits(script)?;
     if script == now {
-        return Err("that changes nothing: the active script is the same already".to_string());
+        return Err("that changes nothing: the draft is the same already".to_string());
     }
     state.runner.check(script).await?;
-    state.store.activate(script).await?;
+    state.store.redraft(script).await?;
     Ok(run::ends(&script::changed(now, script)))
 }
 
@@ -126,7 +129,7 @@ async fn rewrite(state: &State, program: Program, asked: Rewrite) -> Result<Stri
         true => Some(state.changing.lock().await),
         false => None,
     };
-    let now = state.store.active().await?;
+    let now = state.store.draft().await?;
     let wrote = filter::run(&state.runner, program, &now, &asked.arguments, asked.timeout_seconds).await?;
     match asked.apply {
         true => keep(state, &now, &wrote.script()?).await,
@@ -134,28 +137,28 @@ async fn rewrite(state: &State, program: Program, asked: Rewrite) -> Result<Stri
     }
 }
 
-/// Call the tool `name`. What changes the active script, or saves it, holds
+/// Call the tool `name`. What changes the draft, or saves it, holds
 /// `changing` from before it reads it.
 async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Value, String> {
     Ok(match name {
         "read_script" => {
             let asked: Read = parameters(arguments)?;
-            json!(run::ends(&script::read(&state.store.active().await?, asked.start_line, asked.end_line)))
+            json!(run::ends(&script::read(&state.store.draft().await?, asked.start_line, asked.end_line)))
         }
         "write_script" => {
             let asked: Write = parameters(arguments)?;
             let _changing = state.changing.lock().await;
-            json!(keep(state, &state.store.active().await?, &script::tidy(&asked.script)).await?)
+            json!(keep(state, &state.store.draft().await?, &script::tidy(&asked.script)).await?)
         }
         "edit_script" => {
             let asked: Edits = parameters(arguments)?;
             let _changing = state.changing.lock().await;
-            let now = state.store.active().await?;
+            let now = state.store.draft().await?;
             json!(keep(state, &now, &script::edit(&now, &asked.edits)?).await?)
         }
         "grep_script" => {
             let asked: Grep = parameters(arguments)?;
-            json!(filter::run(&state.runner, Program::Grep, &state.store.active().await?, &asked.arguments, asked.timeout_seconds).await?.shown())
+            json!(filter::run(&state.runner, Program::Grep, &state.store.draft().await?, &asked.arguments, asked.timeout_seconds).await?.shown())
         }
         "sed_script" => json!(rewrite(state, Program::Sed, parameters(arguments)?).await?),
         "awk_script" => json!(rewrite(state, Program::Awk, parameters(arguments)?).await?),
@@ -166,24 +169,39 @@ async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Valu
         "save_script_version" => {
             let asked: Save = parameters(arguments)?;
             let _changing = state.changing.lock().await;
-            state.store.save(&asked.version, &state.store.active().await?, asked.overwrite).await?;
-            json!(format!("The active script is saved as {:?}.", asked.version))
+            state.store.save(&asked.version, &state.store.draft().await?, asked.overwrite).await?;
+            json!(format!("The draft is saved as {:?}.", asked.version))
         }
         "load_script_version" => {
             let asked: Named = parameters(arguments)?;
             let _changing = state.changing.lock().await;
-            let (now, saved) = (state.store.active().await?, state.store.saved(&asked.version).await?);
+            let (now, saved) = (state.store.draft().await?, state.store.saved(&asked.version).await?);
             if now == saved {
-                return Ok(json!(format!("The active script is the same as {:?} already.", asked.version)));
+                return Ok(json!(format!("The draft is the same as {:?} already.", asked.version)));
             }
-            // It was the active script once, and so is valid.
-            state.store.activate(&saved).await?;
+            // It was the draft once, and so is valid.
+            state.store.redraft(&saved).await?;
             json!(format!("{:?} is loaded. {}", asked.version, run::ends(&script::changed(&now, &saved))))
         }
         "delete_script_version" => {
             let asked: Named = parameters(arguments)?;
+            let _changing = state.changing.lock().await;
             state.store.delete(&asked.version).await?;
             json!(format!("The version {:?} is deleted.", asked.version))
+        }
+        "set_handler" => {
+            let asked: Named = parameters(arguments)?;
+            let _changing = state.changing.lock().await;
+            json!(match state.store.handle(&asked.version).await? {
+                Some(before) if before == asked.version => format!("The version {before:?} is the handler already."),
+                Some(before) => format!("The version {:?} is the handler, in place of {before:?}.", asked.version),
+                None => format!("The version {:?} is the handler.", asked.version),
+            })
+        }
+        "clear_handler" => {
+            let Nothing {} = parameters(arguments)?;
+            let _changing = state.changing.lock().await;
+            json!(format!("There is no handler now. It was {:?}.", state.store.unhandle().await?))
         }
         _ => return Err(format!("there is no tool named {name}")),
     })

@@ -45,7 +45,7 @@ pub struct Grep {
 pub struct Rewrite {
     /// What follows the program's name, one argument each, as `["-E", "10,20d"]`.
     pub arguments: Vec<String>,
-    /// Whether what it prints becomes the active script. Absent, it is only
+    /// Whether what it prints becomes the draft. Absent, it is only
     /// shown.
     #[serde(default)]
     pub apply: bool,
