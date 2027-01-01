@@ -69,8 +69,8 @@ runs, and every request waits for the agent.
 - **`extra_memory`** is to be 67108864 bytes (64 MiB) for each of `concurrency` after the first: 201326592
   for 4.
 - **`authorizer`** is what this tool itself may do. `"admin"` works. To allow it less, name an authorizer tool
-  that allows it `agents/message`, to tell its agent what waits, and `tools/list` and `tools/api`, if its
-  script forwards requests. With `"none"` its agent is told nothing, and every forward fails.
+  that allows it `agents/message` and `agents/list`, to tell its agent what waits and to see when it stops
+  working, and `tools/list` and `tools/api`, if its script forwards requests. With `"none"` its agent is told nothing, and every forward fails.
 - **Do not make it its own authorizer**: telling its agent that a request waits would itself wait for the agent.
 - **Do not make it decide for the agent that operates it** before that agent's script approves what the
   agent needs: a request of its own would wait for the agent to approve it.
@@ -86,7 +86,10 @@ You have 3 requests waiting
 ```
 
 - **The count is of every request that waits**, new or not.
-- **At most once a minute**, and only when a request it was not told of waits.
+- **At most once a minute**: when a new request waits, and again whenever the agent stops working while any
+  request still waits. An agent that leaves a request undecided is messaged about every minute, and each
+  message is a run of its model. Approving or denying the request ends it.
+- **Never when nothing waits.**
 - **It starts an agent that is not running.**
 - **It is sent again every minute until it is delivered.** One that your authorizer refuses is not: the next
   is sent when another request comes.
