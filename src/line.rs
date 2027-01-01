@@ -169,7 +169,7 @@ mod confined {
         std::env::var("SWITCHBOARD_TEST_LAUNCHER").ok()?;
         let store = Store::at(store::fresh(what).await?);
         let (sent, forwarded) = mpsc::unbounded_channel();
-        let state: Shared = Arc::new(State { store, peers: Peers { fake: Some(Fake(Mutex::new(sent))), ..Peers::default() }, ..State::default() });
+        let state: Shared = Arc::new(State { store, peers: Peers::faked(Fake(Mutex::new(sent))), ..State::default() });
         let owner = json!({ "template": "aaaa", "index": 0 });
         let registered = json!({ "arguments": {}, "template": "77aa", "image": { "digest": format!("sha256:{}", "0".repeat(64)), "references": [] }, "kind": "tool", "owner": { "agent": owner } });
         let agent = key::Agent { template: "aaaa".to_string(), index: 0, name: None };

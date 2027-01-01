@@ -57,7 +57,7 @@ pub struct Peers {
     civilization: Civilization,
     /// What a test answers in the civilization's place, where there is one.
     #[cfg(all(test, target_os = "linux"))]
-    pub fake: Option<fake::Fake>,
+    fake: Option<fake::Fake>,
 }
 
 /// Which of the tools `found`, each by its template's id, is the one:
@@ -80,6 +80,12 @@ fn read(status: Option<u16>, answer: &[u8]) -> Result<Answer, String> {
 }
 
 impl Peers {
+    /// Peers whose part a test plays.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn faked(fake: fake::Fake) -> Peers {
+        Peers { fake: Some(fake), ..Peers::default() }
+    }
+
     /// Put `question` to the Switchboard-Authorizer of the agent `index` of
     /// `template`. It was forwarded `forwards` times before.
     pub async fn forward(&self, own: &Own, template: &str, index: u64, relay: Option<&Relay>, forwards: u32, question: Question) -> Result<Answer, String> {
