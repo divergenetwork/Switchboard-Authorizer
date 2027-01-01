@@ -157,7 +157,7 @@ assert ask() == ask(door="/api/authorizer") == {"authorized": True}
 # The proxy makes the reader's role and names it. Here it is made by hand,
 # by the name the tool asks for.
 call("sql_query", failed=True, sql="select 1")
-psql = lambda sql: subprocess.run(["psql", "-h", "127.0.0.1", "-p", "81", "-U", "admin", "-c", sql], check=True, stdout=subprocess.DEVNULL)
+psql = lambda sql: subprocess.run(["psql", "-h", "127.0.0.1", "-p", "5432", "-d", "admin", "-U", "admin", "-c", sql], check=True, stdout=subprocess.DEVNULL)
 psql('create role reader login')
 named = re.search(r'role "([^"]+)" does not exist', call("sql_query", failed=True, sql="select 1")).group(1)
 psql('create role "%s"; grant "%s" to reader' % (named, named))

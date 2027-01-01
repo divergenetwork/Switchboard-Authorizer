@@ -16,17 +16,19 @@ if command -v cygpath > /dev/null 2>&1; then
     export MSYS_NO_PATHCONV=1
 fi
 
-$podman build --quiet --tag localhost/switchboard-check-image --file "$root/Containerfile" "$root" > /dev/null
+# `BUILT=1` tries the image as it was built last.
+[ -n "${BUILT:-}" ] || $podman build --quiet --tag localhost/switchboard-check-image --file "$root/Containerfile" "$root" > /dev/null
 $podman build --quiet --tag switchboard-check --file "$root/scripts/check.Containerfile" "$root/scripts" > /dev/null
 
 # The tool first: it is on the other's network.
 trap 'for one in tool postgres; do $podman rm --force --time 0 "switchboard-check-$one" > /dev/null 2>&1 || true; done' EXIT
-$podman run --detach --name switchboard-check-postgres --sysctl net.ipv4.ip_unprivileged_port_start=0 switchboard-check sh -c '
+$podman run --detach --name switchboard-check-postgres --volume "$root/scripts:/check:ro" switchboard-check sh -c '
     export PATH="/usr/libexec/postgresql18:$PATH"
     install -d -o postgres -g postgres /run/postgresql /data
     su postgres -c "initdb -N -D /data -U admin -A trust -E UTF8 --no-locale" > /dev/null
     echo "create database admin" | su postgres -c "postgres --single -c fsync=off -D /data postgres" > /dev/null
-    exec su postgres -c "postgres -D /data -c fsync=off -c listen_addresses=127.0.0.1 -p 81"' > /dev/null
+    python3 -B /check/image-check-relay.py &
+    exec su postgres -c "postgres -D /data -c fsync=off -c listen_addresses=127.0.0.1"' > /dev/null
 # The tool is not started until it answers, as with the proxy.
 tries=0
 until $podman exec switchboard-check-postgres /usr/libexec/postgresql18/pg_isready -q -h 127.0.0.1 -p 81; do
