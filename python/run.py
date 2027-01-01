@@ -54,6 +54,9 @@ def decided(code, text, question):
         trace = error.__traceback__
         while trace is not None and trace.tb_frame.f_code.co_filename != NAME:
             trace = trace.tb_next
+        # What the script held is let go: where it ran out of memory, there is
+        # none to say so with.
+        traceback.clear_frames(error.__traceback__)
         return {"error": "".join(traceback.format_exception(type(error), error, trace))}
     if isinstance(decision, switchboard.Approve):
         return {"decision": "approve"}
