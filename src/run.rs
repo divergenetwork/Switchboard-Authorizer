@@ -578,10 +578,6 @@ def tried():
         try: os.fstat(descriptor)
         except OSError: continue
         held.append(descriptor)
-    # Where it is run by itself, Python has the file that it was started with.
-    if held[4:] == [4]:
-        assert os.path.samestat(os.fstat(4), os.stat(os.path.dirname(switchboard.__file__) + "/run.py"))
-        held.pop()
     assert held == [0, 1, 2, 3], held
 
 def authorize(caller, path, request):

@@ -110,7 +110,7 @@ mod linux {
     use nix::sys::resource::{Resource, setrlimit};
     use nix::sys::signal::{SigSet, Signal, kill};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::{Gid, Pid, Uid, setgroups, setresgid, setresuid, setsid};
+    use nix::unistd::{Gid, Pid, Uid, close, setgroups, setresgid, setresuid, setsid};
     use seccompiler::{BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch, sock_filter};
 
     use super::Order;
@@ -509,6 +509,8 @@ mod linux {
         set_pdeathsig(Signal::SIGKILL).map_err(failed("the script could not be tied to the launcher"))?;
         // The launcher's pipe, opened while it still may be: see below.
         let mut living = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/proc/self/fd/{alive}")).map_err(|error| format!("the launcher could not be looked for: {error}"))?;
+        // The one it came by is not the script's to have: rule 2.
+        close(alive.parse::<i32>().map_err(|error| format!("the launcher could not be looked for: {error}"))?).map_err(failed("the launcher's pipe could not be let go"))?;
         SigSet::all().thread_unblock().map_err(failed("the signals could not be let through"))?;
         // A session of its own: the server's is not one it may signal.
         let _ = setsid();
