@@ -32,7 +32,7 @@ imara-diff = "0.2.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 # What confines a script: the account and the limits; Landlock; seccomp.
 libc = { version = "0.2.191" }
-nix = { version = "0.31.4", default-features = false, features = ["fs", "process", "resource", "signal", "user"] }
+nix = { version = "0.31.4", default-features = false, features = ["fs", "process", "resource", "signal", "socket", "uio", "user"] }
 landlock = { version = "0.4.8" }
 seccompiler = { version = "0.5.0" }
 

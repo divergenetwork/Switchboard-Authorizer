@@ -47,6 +47,15 @@
 //!    script is left running. Where the launcher is itself killed, the
 //!    script's first process ends with it, and [`end`] ends the rest.
 //!
+//! 8. **What keeps the handler ready starts scripts itself**, and runs
+//!    none of one: `python/keep.py`, an order that [keeps](Order::keeps).
+//!    It is shut in as a script is, but that it may start a process, and
+//!    that it stays root with three capabilities: to become an account, by
+//!    its user and its group, and to end a process. Each process it starts
+//!    puts on what it lacks itself, an account of its lane and
+//!    [`filters`], before it is given a question or runs any of the
+//!    script.
+//!
 //! None of it needs a capability that a container is not given: there is
 //! no namespace here, since making one needs `CAP_SYS_ADMIN`.
 //!
@@ -77,10 +86,13 @@ pub struct Order {
     pub read: Vec<PathBuf>,
     /// What it may run, and read: files.
     pub execute: Vec<PathBuf>,
+    /// Whether it is what starts scripts, and no script: rule 8. The
+    /// account is then not taken.
+    pub keeps: bool,
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{confined, launch};
+pub use linux::{confined, filters, launch};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -109,6 +121,9 @@ mod linux {
 
     /// How many descriptors a script may have open.
     const OPEN: u64 = 64;
+
+    /// How many what starts scripts may: rule 8.
+    const KEEPING: u64 = 1024;
 
     /// How far from a script's account is the one its launcher is of while
     /// it acts as it. Nothing runs as that, and it is each account's own:
@@ -181,6 +196,50 @@ mod linux {
         Ok(())
     }
 
+    /// End every process whose parent is this one: what was left by one
+    /// that [keeps](Order::keeps). None of them can start another.
+    fn orphans() -> Result<(), String> {
+        let own = std::process::id().to_string();
+        for process in std::fs::read_dir("/proc").map_err(|error| format!("the processes could not be listed: {error}"))?.flatten() {
+            let Ok(number) = process.file_name().to_string_lossy().parse::<i32>() else { continue };
+            let Ok(status) = std::fs::read_to_string(process.path().join("status")) else { continue };
+            // Not waited for until this is over, so the number is no other's.
+            if status.lines().find_map(|line| line.strip_prefix("PPid:")).map(str::trim) == Some(own.as_str()) {
+                let _ = kill(Pid::from_raw(number), Signal::SIGKILL);
+            }
+        }
+        Ok(())
+    }
+
+    /// Give up every capability but those of rule 8, for good.
+    fn capable() -> Result<(), String> {
+        /// `CAP_KILL`, `CAP_SETGID` and `CAP_SETUID`.
+        const KEPT: [u32; 3] = [5, 6, 7];
+        let kept = KEPT.iter().fold(0u32, |kept, capability| kept | 1 << capability);
+        // What a program it runs could have again. The last that the kernel
+        // knows is before the first it refuses.
+        for capability in 0..64 {
+            if KEPT.contains(&capability) {
+                continue;
+            }
+            // SAFETY: it takes numbers alone.
+            if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, libc::c_ulong::from(capability), 0, 0, 0) } != 0 {
+                match Errno::last() {
+                    Errno::EINVAL if capability > 0 => break,
+                    error => return Err(format!("a capability could not be given up: {error}")),
+                }
+            }
+        }
+        // What it has. Version 3 of the call, of this process.
+        let header: [u32; 2] = [0x2008_0522, 0];
+        let sets: [u32; 6] = [kept, kept, 0, 0, 0, 0];
+        // SAFETY: both are as long as version 3 reads, and outlive it.
+        if unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), sets.as_ptr()) } != 0 {
+            return Err(format!("the capabilities could not be given up: {}", Errno::last()));
+        }
+        Ok(())
+    }
+
     /// The launcher: rules 1, 3 and 7. The answer is the script's
     /// exit code; of a script that a signal ended, 128 and the
     /// signal's number, as a shell says it.
@@ -188,7 +247,7 @@ mod linux {
     /// It holds one end of a pipe for as long as it lives, and the
     /// confined step reads the other to know that it still does.
     pub fn launch(order: &str) -> Result<i32, String> {
-        let account = read(order)?.account.0;
+        let Order { account: (account, _), keeps, .. } = read(order)?;
         // Nothing is open but the script's three pipes: a descriptor
         // more would be a way out.
         let own = std::fs::read_dir("/proc/self/fd").map_err(|error| format!("the open descriptors could not be listed: {error}"))?;
@@ -201,7 +260,9 @@ mod linux {
             }
         }
         // Rule 7: nothing of a script before this one is there.
-        end(account)?;
+        if !keeps {
+            end(account)?;
+        }
         // What the script leaves without a parent is this process's, to
         // be waited for.
         set_child_subreaper(true).map_err(failed("the script's processes could not be answered for"))?;
@@ -237,7 +298,10 @@ mod linux {
             }
         }
         // Rule 3: every other goes with it, and is waited for.
-        killed(account)?;
+        match keeps {
+            true => orphans()?,
+            false => killed(account)?,
+        }
         loop {
             match waitpid(None, None) {
                 Err(Errno::ECHILD) => break,
@@ -247,6 +311,13 @@ mod linux {
         }
         drop(living);
         Ok(ended.unwrap_or(1))
+    }
+
+    /// The filters of a script, each as the kernel takes it, in
+    /// hexadecimal: what `python/keep.py` puts on what it starts.
+    pub fn filters() -> Result<Vec<String>, String> {
+        let written = |filter: BpfProgram| filter.iter().flat_map(|one| [one.code.to_ne_bytes().as_slice(), &[one.jt, one.jf], &one.k.to_ne_bytes()].concat()).map(|byte| format!("{byte:02x}")).collect();
+        Ok(refusals(false)?.into_iter().map(written).collect())
     }
 
     /// Rule 5.
@@ -298,7 +369,8 @@ mod linux {
     }
 
     /// Rule 6: the filters, each put on after the one before it.
-    fn filters() -> Result<Vec<BpfProgram>, String> {
+    /// Where it `keeps`, they let it start a process, and tie one to itself.
+    fn refusals(keeps: bool) -> Result<Vec<BpfProgram>, String> {
         let architecture: TargetArch = std::env::consts::ARCH.try_into().map_err(|error| format!("seccomp is not known for this processor: {error}"))?;
         // What is refused outright: what makes a namespace or a mount,
         // what reaches another process, the kernel's keys or its tracing.
@@ -362,8 +434,6 @@ mod linux {
             libc::SYS_mq_unlink,
             libc::SYS_memfd_create,
             libc::SYS_memfd_secret,
-            // Rule 3: a process or a thread.
-            libc::SYS_clone,
             // `statmount`, `listmount` and `open_tree_attr`, which have
             // one number on every processor and no name here yet.
             457,
@@ -371,13 +441,21 @@ mod linux {
             467,
         ];
         #[cfg(target_arch = "x86_64")]
-        refused.extend([libc::SYS_kexec_file_load, libc::SYS_modify_ldt, libc::SYS_fork, libc::SYS_vfork]);
+        refused.extend([libc::SYS_kexec_file_load, libc::SYS_modify_ldt]);
         // `kexec_file_load`.
         #[cfg(target_arch = "aarch64")]
         refused.push(294);
+        // Rule 3: a process or a thread.
+        if !keeps {
+            refused.push(libc::SYS_clone);
+            #[cfg(target_arch = "x86_64")]
+            refused.extend([libc::SYS_fork, libc::SYS_vfork]);
+        }
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = refused.into_iter().map(|call| (call, Vec::new())).collect();
         // Rule 7: what ends it when the launcher is gone is not taken off.
-        rules.insert(libc::SYS_prctl, vec![when(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, libc::PR_SET_PDEATHSIG as u64)?]);
+        if !keeps {
+            rules.insert(libc::SYS_prctl, vec![when(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, libc::PR_SET_PDEATHSIG as u64)?]);
+        }
         let mut filters = vec![refusing(rules, libc::EPERM, architecture)?];
         // `clone3` hides its flags from a filter, so there is none: a
         // caller told so falls back to `clone`, which is refused.
@@ -399,6 +477,21 @@ mod linux {
             sock_filter { code: 0x06, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW },
         ]);
         Ok(filters)
+    }
+
+    /// Rule 4: take the account, with no group but its own.
+    fn become_account(order: &Order) -> Result<(), String> {
+        let (user, group) = (Uid::from_raw(order.account.0), Gid::from_raw(order.account.1));
+        if user.is_root() || group.as_raw() == 0 {
+            return Err("a script is not run as root".to_string());
+        }
+        setgroups(&[]).map_err(failed("the groups could not be left"))?;
+        setresgid(group, group, group).map_err(failed("the group could not be taken"))?;
+        setresuid(user, user, user).map_err(failed("the account could not be taken"))?;
+        if setresuid(Uid::from_raw(0), Uid::from_raw(0), Uid::from_raw(0)).is_ok() {
+            return Err("the account could be left again".to_string());
+        }
+        Ok(())
     }
 
     /// The confined step: rules 1 and 4 to 7. It returns only where it
@@ -424,22 +517,20 @@ mod linux {
         std::fs::write("/proc/self/oom_score_adj", "1000").map_err(|error| format!("the script could not be marked to be ended first: {error}"))?;
         setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(failed("the limits could not be set"))?;
         setrlimit(Resource::RLIMIT_FSIZE, 0, 0).map_err(failed("the limits could not be set"))?;
-        setrlimit(Resource::RLIMIT_NOFILE, OPEN, OPEN).map_err(failed("the limits could not be set"))?;
+        // Two for each script it has started, where it starts them.
+        let open = if order.keeps { KEEPING } else { OPEN };
+        setrlimit(Resource::RLIMIT_NOFILE, open, open).map_err(failed("the limits could not be set"))?;
         std::env::set_current_dir(&order.directory).map_err(|error| format!("{} could not be entered: {error}", order.directory.display()))?;
         // Rule 4: nothing is gained by running a program, from here on.
         set_no_new_privs().map_err(failed("new privileges could not be refused"))?;
         // Rule 5.
         landlocked(&order)?;
-        // Rule 4: the account, with no group but its own.
-        let (user, group) = (Uid::from_raw(order.account.0), Gid::from_raw(order.account.1));
-        if user.is_root() || group.as_raw() == 0 {
-            return Err("a script is not run as root".to_string());
-        }
-        setgroups(&[]).map_err(failed("the groups could not be left"))?;
-        setresgid(group, group, group).map_err(failed("the group could not be taken"))?;
-        setresuid(user, user, user).map_err(failed("the account could not be taken"))?;
-        if setresuid(Uid::from_raw(0), Uid::from_raw(0), Uid::from_raw(0)).is_ok() {
-            return Err("the account could be left again".to_string());
+        if order.keeps {
+            // Rule 8.
+            setgroups(&[]).map_err(failed("the groups could not be left"))?;
+            capable()?;
+        } else {
+            become_account(&order)?;
         }
         // Rule 7, again, and then that the launcher is still there: its
         // end of the pipe is open for as long as it lives, and with it
@@ -451,7 +542,7 @@ mod linux {
         }
         drop(living);
         // Rule 6, last: what it refuses is what was needed above.
-        for filter in filters()? {
+        for filter in refusals(order.keeps)? {
             seccompiler::apply_filter(&filter).map_err(|error| format!("seccomp could not be put on: {error}"))?;
         }
         let error = Command::new(&order.program).args(&order.arguments).env_clear().envs(order.environment.iter().map(|(name, value)| (name, value))).exec();

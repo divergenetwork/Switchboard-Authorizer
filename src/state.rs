@@ -6,6 +6,7 @@ use diverge_sdk::civilization::key;
 use diverge_sdk::container_proxy::inside::register::request::Request;
 use tokio::sync::{Mutex, OnceCell};
 
+use crate::keep::Keeper;
 use crate::line::Line;
 use crate::peers::Peers;
 use crate::query::Reader;
@@ -32,6 +33,8 @@ pub struct State {
     pub store: Store,
     /// What runs what the agent's own tools run, apart from every slot.
     pub runner: Runner,
+    /// What keeps the handler ready to run.
+    pub keeper: Keeper,
     /// The requests that wait for the agent.
     pub queue: Queue,
     /// What a test answers the notifications with, where there is one.

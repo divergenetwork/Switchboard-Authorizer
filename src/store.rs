@@ -23,6 +23,7 @@
 //!    connection to this program, so a start deletes what is there: see
 //!    [`queue`](crate::queue).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -30,7 +31,7 @@ use diverge_sdk::container_proxy::inside::register::request::Request;
 use diverge_sdk::container_proxy::inside::{Client, Scope, role_name};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row as _};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 /// The script before its agent writes one: rule 1.
 pub const STARTER: &str = "from switchboard import Approve, Deny, Forward, Queue\n\n\ndef authorize(caller, path, request):\n    return Queue()\n";
@@ -102,6 +103,9 @@ fn named(version: &str) -> Result<(), String> {
     }
 }
 
+/// The handler's script, and its time limit.
+pub type Handler = (Arc<str>, Duration);
+
 /// The pool, made and its tables ensured on first use. A failure leaves
 /// nothing behind, so the next use tries again.
 #[derive(Default)]
@@ -109,13 +113,16 @@ pub struct Store {
     /// Where the database is, where it is not the proxy's.
     at: Option<String>,
     instance: OnceCell<PgPool>,
+    /// The handler, once it was read, and until it is changed: every request
+    /// asks for it, and nothing else changes what the database holds.
+    handler: Mutex<Option<Option<Handler>>>,
 }
 
 impl Store {
     /// A store on the database at `url`, and not on the proxy's.
     #[cfg(test)]
     pub fn at(url: String) -> Store {
-        Store { at: Some(url), instance: OnceCell::new() }
+        Store { at: Some(url), ..Store::default() }
     }
 
     /// Where a test's is.
@@ -211,9 +218,14 @@ impl Store {
     }
 
     /// The handler's script and its time limit, if there is a handler.
-    pub async fn handler(&self) -> Result<Option<(String, Duration)>, String> {
+    pub async fn handler(&self) -> Result<Option<Handler>, String> {
+        let mut known = self.handler.lock().await;
+        if let Some(handler) = known.as_ref() {
+            return Ok(handler.clone());
+        }
         let handler: Option<(String, i64)> = sqlx::query_as("select script, timeout_seconds from handler join saved using (version)").fetch_optional(self.instance().await?).await.map_err(failed)?;
-        Ok(handler.map(|(script, seconds)| (script, Duration::from_secs(seconds as u64))))
+        let handler = handler.map(|(script, seconds)| (Arc::from(script), Duration::from_secs(seconds as u64)));
+        Ok(known.insert(handler).clone())
     }
 
     /// Make `version` the handler, which may take `limit`, and answer which
@@ -221,6 +233,9 @@ impl Store {
     pub async fn handle(&self, version: &str, limit: Duration) -> Result<Option<String>, String> {
         named(version)?;
         let instance = self.instance().await?;
+        // Held until it is changed, and read anew after, even where that failed.
+        let mut known = self.handler.lock().await;
+        *known = None;
         let before = sqlx::query_scalar("select version from handler").fetch_optional(instance).await.map_err(failed)?;
         let set = sqlx::query("insert into handler (version, timeout_seconds) select version, $2 from saved where version = $1 on conflict (one) do update set version = excluded.version, timeout_seconds = excluded.timeout_seconds").bind(version).bind(limit.as_secs() as i64).execute(instance).await.map_err(failed)?;
         match set.rows_affected() {
@@ -231,6 +246,8 @@ impl Store {
 
     /// Leave no handler, and answer which version was.
     pub async fn unhandle(&self) -> Result<String, String> {
+        let mut known = self.handler.lock().await;
+        *known = None;
         let was: Option<String> = sqlx::query_scalar("delete from handler returning version").fetch_optional(self.instance().await?).await.map_err(failed)?;
         was.ok_or_else(|| "there is no handler".to_string())
     }
@@ -321,7 +338,7 @@ mod tests {
             store.save(version, version, false).await.expect("saved");
         }
         assert_eq!(store.handle("v1", Duration::from_secs(5)).await, Ok(None));
-        assert_eq!(store.handler().await, Ok(Some(("v1".to_string(), Duration::from_secs(5)))));
+        assert_eq!(store.handler().await, Ok(Some((Arc::from("v1"), Duration::from_secs(5)))));
         assert_eq!(store.handle("v1", Duration::from_secs(7)).await, Ok(Some("v1".to_string())));
         assert_eq!(store.list().await.expect("listed").iter().map(|one| one.timeout_seconds).collect::<Vec<_>>(), [None, Some(7)]);
         // Neither overwritten nor deleted, here or at another start.

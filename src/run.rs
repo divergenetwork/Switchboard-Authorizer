@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::confine::Order;
 
@@ -41,7 +41,7 @@ const HEAD: usize = 10_000;
 const TAIL: usize = 20_000;
 
 /// How large what is written as an answer may be, in bytes.
-const ANSWER: u64 = 1024 * 1024;
+pub const ANSWER: u64 = 1024 * 1024;
 
 /// The exit code of a script the kernel ended, as it does where the
 /// container's memory runs out: 128 and the signal's number.
@@ -176,9 +176,9 @@ pub struct Runner {
 }
 
 /// The order a script is run by.
-async fn ordered() -> Result<Order, String> {
+pub async fn ordered(program: &str) -> Result<Order, String> {
     let python = tokio::fs::canonicalize(PYTHON).await.map_err(|error| format!("there is no Python: {error}"))?;
-    let arguments = ["-I", "-S", "-B", "-u", "-X", "utf8"].iter().map(|flag| flag.to_string()).chain([format!("{LIBRARY}/run.py")]).collect();
+    let arguments = ["-I", "-S", "-B", "-u", "-X", "utf8"].iter().map(|flag| flag.to_string()).chain([format!("{LIBRARY}/{program}")]).collect();
     Ok(Order {
         program: python.clone(),
         arguments,
@@ -187,11 +187,12 @@ async fn ordered() -> Result<Order, String> {
         account: (ACCOUNT, ACCOUNT),
         read: ["/usr/lib", "/lib", LIBRARY, "/dev/urandom", "/dev/random", "/dev/zero"].iter().map(PathBuf::from).collect(),
         execute: vec![python, loader()],
+        keeps: false,
     })
 }
 
 /// The program that shuts a script in: this one, again.
-fn launcher() -> Result<PathBuf, String> {
+pub fn launcher() -> Result<PathBuf, String> {
     // A test is another program, and is told where this one is.
     #[cfg(test)]
     if let Ok(launcher) = std::env::var("SWITCHBOARD_TEST_LAUNCHER") {
@@ -201,7 +202,7 @@ fn launcher() -> Result<PathBuf, String> {
 }
 
 /// Everything of `from`, by its two ends.
-async fn drained(mut from: impl AsyncRead + Unpin) -> String {
+pub async fn drained(mut from: impl AsyncRead + Unpin) -> String {
     let mut output = Output::default();
     let mut piece = vec![0; 16 * 1024];
     while let Ok(read @ 1..) = from.read(&mut piece).await {
@@ -226,12 +227,17 @@ impl Runner {
         Runner { held: Arc::default(), lane }
     }
 
+    /// This lane, had until what is answered is dropped, and its account:
+    /// rule 5.
+    pub async fn had(&self) -> (OwnedMutexGuard<()>, u32) {
+        (self.held.clone().lock_owned().await, ACCOUNT + self.lane)
+    }
+
     /// Run `order` with `asked` as its input, to its end or to `limit`, as
     /// this lane's account, whatever the order says.
     pub async fn run(&self, order: &Order, asked: String, limit: Option<Duration>) -> Result<Ran, String> {
         // Rule 5.
-        let held = self.held.clone().lock_owned().await;
-        let account = ACCOUNT + self.lane;
+        let (held, account) = self.had().await;
         let order = serde_json::to_string(&Order { account: (account, account), ..order.clone() }).map_err(|error| error.to_string())?;
         let mut script = tokio::process::Command::new(launcher()?).arg("--launch").arg(order).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|error| format!("the script could not be run: {error}"))?;
         // Rule 6: it is waited for by a task of its own, which a caller
@@ -279,7 +285,7 @@ impl Runner {
 
     /// Whether `script` is Python: rule 2. The error says the line.
     pub async fn check(&self, script: &str) -> Result<(), String> {
-        let ran = self.run(&ordered().await?, json!({ "script": script }).to_string(), None).await?;
+        let ran = self.run(&ordered("run.py").await?, json!({ "script": script }).to_string(), None).await?;
         let answer: Map<String, Value> = serde_json::from_slice(&ran.answer).map_err(|_| format!("the script could not be checked, and nothing was changed: {}", ran.printed.trim()))?;
         match answer.get("syntax") {
             None => Ok(()),
@@ -302,41 +308,46 @@ impl Runner {
             script: &'a str,
             question: &'a Question,
         }
-        /// What `run.py` answers where nothing was decided.
-        #[derive(Deserialize)]
-        struct Undecided {
-            error: Option<String>,
-            syntax: Option<Wrong>,
-        }
-        #[derive(Deserialize)]
-        struct Wrong {
-            line: Option<u64>,
-            message: String,
-        }
         let run = async {
             let asked = serde_json::to_string(&Asked { script, question }).map_err(|error| error.to_string())?;
-            self.run(&ordered().await?, asked, Some(limit)).await
+            self.run(&ordered("run.py").await?, asked, Some(limit)).await
         };
-        let ran = match run.await {
-            Ok(ran) => ran,
-            Err(why) => return Decided { decision: Err(why), printed: String::new() },
-        };
-        let decision = match ran.code {
-            None => Err(format!("the script reached its time limit, {} seconds, and was ended", limit.as_secs())),
-            Some(code) => serde_json::from_slice::<Decision>(&ran.answer).map_err(|unread| match serde_json::from_slice::<Undecided>(&ran.answer) {
-                Ok(Undecided { error: Some(error), .. }) => ends(&error),
-                Ok(Undecided { syntax: Some(Wrong { line, message }), .. }) => match line {
-                    Some(line) => format!("the script is not Python. Line {line}: {message}"),
-                    None => format!("the script is not Python: {message}"),
-                },
-                // A relay that is none is read here, and not by the script.
-                Ok(_) => format!("what the script decided could not be read: {unread}"),
-                Err(_) if code == KILLED => "the script was killed, as happens where the tool runs out of memory".to_string(),
-                Err(_) => format!("the script ended without deciding, with the exit code {code}"),
-            }),
-        };
-        Decided { decision, printed: ran.printed }
+        decided(run.await, limit)
     }
+}
+
+/// What a script decided, or why it decided nothing, of how its run ended.
+pub fn decided(ran: Result<Ran, String>, limit: Duration) -> Decided {
+    /// What `run.py` answers where nothing was decided.
+    #[derive(Deserialize)]
+    struct Undecided {
+        error: Option<String>,
+        syntax: Option<Wrong>,
+    }
+    #[derive(Deserialize)]
+    struct Wrong {
+        line: Option<u64>,
+        message: String,
+    }
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(why) => return Decided { decision: Err(why), printed: String::new() },
+    };
+    let decision = match ran.code {
+        None => Err(format!("the script reached its time limit, {} seconds, and was ended", limit.as_secs())),
+        Some(code) => serde_json::from_slice::<Decision>(&ran.answer).map_err(|unread| match serde_json::from_slice::<Undecided>(&ran.answer) {
+            Ok(Undecided { error: Some(error), .. }) => ends(&error),
+            Ok(Undecided { syntax: Some(Wrong { line, message }), .. }) => match line {
+                Some(line) => format!("the script is not Python. Line {line}: {message}"),
+                None => format!("the script is not Python: {message}"),
+            },
+            // A relay that is none is read here, and not by the script.
+            Ok(_) => format!("what the script decided could not be read: {unread}"),
+            Err(_) if code == KILLED => "the script was killed, as happens where the tool runs out of memory".to_string(),
+            Err(_) => format!("the script ended without deciding, with the exit code {code}"),
+        }),
+    };
+    Decided { decision, printed: ran.printed }
 }
 
 #[cfg(test)]
@@ -362,6 +373,7 @@ mod confined {
     use std::time::Instant;
 
     use super::*;
+    use crate::keep::Keeper;
     use crate::store::STARTER;
 
     fn ready() -> bool {
@@ -372,8 +384,17 @@ mod confined {
         serde_json::from_str(r#"{"caller":{"type":"agent","template":"9f2c","index":2},"path":"agents/message","request":{"text":"hé","large":123456789012345678901234567890}}"#).expect("a question")
     }
 
+    /// What came of `script`, run by itself and then by what keeps it, which
+    /// is to be the same.
     async fn on(runner: &Runner, script: &str, seconds: u64) -> Value {
-        let decided = runner.decide(script, &question(), Duration::from_secs(seconds)).await;
+        let limit = Duration::from_secs(seconds);
+        let alone = said(runner.decide(script, &question(), limit).await);
+        let kept = said(Keeper::default().decide(runner, &Arc::from(script), &question(), limit).await);
+        assert_eq!(alone, kept, "{script}");
+        kept
+    }
+
+    fn said(decided: Decided) -> Value {
         let mut said = match decided.decision {
             Ok(decision) => serde_json::to_value(decision).expect("JSON"),
             Err(error) => json!({ "error": error }),
@@ -550,6 +571,18 @@ def tried():
     call("tracing", libc.ptrace, 0, 0, 0, 0)
     call("shared memory that stays", libc.shmget, 0, 4096, 0o1600)
     call("leaving the launcher", libc.prctl, 1, 0, 0, 0, 0)
+
+    # Nothing is open but its own three, and the way its answer goes.
+    held = []
+    for descriptor in range(1024):
+        try: os.fstat(descriptor)
+        except OSError: continue
+        held.append(descriptor)
+    # Where it is run by itself, Python has the file that it was started with.
+    if held[4:] == [4]:
+        assert os.path.samestat(os.fstat(4), os.stat(os.path.dirname(switchboard.__file__) + "/run.py"))
+        held.pop()
+    assert held == [0, 1, 2, 3], held
 
 def authorize(caller, path, request):
     tried()

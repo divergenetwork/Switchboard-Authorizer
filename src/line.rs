@@ -106,7 +106,7 @@ pub async fn authorize(state: &Shared, forwards: u32, body: Body) -> Result<Answ
     let question = read(body).await?;
     // Rule 3.
     let decided = match (state.store.handler().await.map_err(broken)?, &slot.runner) {
-        (Some((script, limit)), Some(runner)) => runner.decide(&script, &question, limit).await,
+        (Some((script, limit)), Some(runner)) => state.keeper.decide(runner, &script, &question, limit).await,
         _ => Decided { decision: Ok(Decision::Queue), printed: String::new() },
     };
     let (held, error) = match decided.decision {

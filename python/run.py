@@ -74,6 +74,12 @@ def decided(code, text, question):
     return {"error": "`authorize` returned %.200r, and it is to return Approve(), Deny(), Queue() or Forward()" % (decision,)}
 
 
+def written(said):
+    """The answer, as it is sent. Half of a character is no text anywhere
+    else."""
+    return json.dumps(said, ensure_ascii=False).encode("utf-8", "replace")
+
+
 def main():
     asked = json.loads(sys.stdin.buffer.read())
     # The answer's way out, kept apart from what the script prints.
@@ -91,10 +97,9 @@ def main():
         said = {"ok": True}
     else:
         said = decided(code, asked["script"], asked["question"])
-    # Half of a character is no text anywhere else.
-    said = json.dumps(said, ensure_ascii=False).encode("utf-8", "replace")
-    answer.write(said)
+    answer.write(written(said))
     answer.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()

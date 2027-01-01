@@ -112,6 +112,7 @@ impl Program {
             environment: vec![("LANG".to_string(), "C.UTF-8".to_string())],
             directory: PathBuf::from("/"),
             // The lane that runs it puts its own here.
+            keeps: false,
             account: (0, 0),
             read: self.libraries().iter().map(PathBuf::from).collect(),
             execute: vec![program, run::loader()],

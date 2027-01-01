@@ -30,6 +30,7 @@ mod authorizer;
 mod civilization;
 mod confine;
 mod filter;
+mod keep;
 mod line;
 mod mcp;
 mod notify;
