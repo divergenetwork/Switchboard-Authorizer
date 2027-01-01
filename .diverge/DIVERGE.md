@@ -23,7 +23,7 @@
 Lets an agent decide what others may do on your civilization, with a Python script it writes.
 
 **It is not finished: it refuses every request.** The agent can write its script, but the
-script is not asked about real requests yet. Do not name this tool as an `authorizer` until it is:
+script is not asked about real requests yet, whichever version is the handler. Do not name this tool as an `authorizer` until it is:
 whatever does can do nothing.
 
 ## Before you start
@@ -90,10 +90,14 @@ A new script returns `Queue()` for everything.
 | `save_script_version` | saves a copy of the script under a name |
 | `load_script_version` | replaces the script with a version |
 | `delete_script_version` | deletes a version |
+| `set_handler` | makes a version the handler: the one that is to decide requests |
+| `clear_handler` | leaves no handler |
 
-- **There is one active script**, which every tool works on. Each change of it is kept at once.
+- **There is one draft**, the script the agent works on. Each change of it is kept at once.
 - **A version is a copy the agent saves itself**, by a name. Nothing is saved by itself, so a change can be
   undone only by loading a version saved before it.
+- **The handler is a version**, and not the draft: editing changes nothing of what decides. It can be neither
+  overwritten nor deleted while it is the handler.
 - **A change that is not valid Python is refused**, and the script stays as it was. A script is at most
   256 KiB.
 
@@ -108,7 +112,7 @@ use 64 MiB of memory, Python's own included.
 
 ## What it keeps
 
-The active script, and up to 100 versions. They stay when the tool is detached from the agent, and are gone
+The draft, up to 100 versions, and which is the handler. They stay when the tool is detached from the agent, and are gone
 when the tool or the agent is deleted.
 
 Source: [github.com/divergenetwork/Switchboard-Authorizer](https://github.com/divergenetwork/Switchboard-Authorizer).

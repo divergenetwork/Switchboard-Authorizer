@@ -52,16 +52,16 @@ assert post("/api/anything", {})[0] == 404
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
 rpc("notifications/initialized", {}, None)
 tools = rpc("tools/list", {})["tools"]
-assert len(tools) == 10
+assert len(tools) == 12
 print("tools/list is %d bytes" % len(json.dumps(tools)))
 
 def read():
-    """The active script, with its line numbers."""
+    """The draft, with its line numbers."""
     return call("grep_script", arguments=["-n", ""], timeout_seconds=5)
 
 
 def versions():
-    return [(one["version"], one["same_as_active"]) for one in call("list_script_versions")["versions"]]
+    return [(one["version"], one["same_as_draft"]) for one in call("list_script_versions")["versions"]]
 
 
 starter = read()
@@ -101,6 +101,18 @@ assert "changes nothing" in call("sed_script", failed=True, arguments=["s/absent
 print(call("sed_script", failed=True, arguments=["1e id"], timeout_seconds=5))
 print(call("awk_script", failed=True, arguments=["BEGIN { system(\"id\") }"], timeout_seconds=5))
 changed = read()
+
+# The handler, which is held.
+assert "no version" in call("set_handler", failed=True, version="absent")
+print(call("set_handler", version="good"))
+assert "is the handler" in call("save_script_version", failed=True, version="good", overwrite=True)
+assert "is the handler" in call("delete_script_version", failed=True, version="good")
+call("save_script_version", version="better", overwrite=False)
+print(call("set_handler", version="better"))
+assert [one["version"] for one in call("list_script_versions")["versions"] if one["handler"]] == ["better"]
+print(call("clear_handler"))
+assert "no handler" in call("clear_handler", failed=True)
+call("delete_script_version", version="better")
 
 # Loaded, overwritten and deleted.
 print(call("load_script_version", version="good"))
