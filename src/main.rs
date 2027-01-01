@@ -1,6 +1,6 @@
 //! Switchboard-Authorizer: the authorizer an agent operates, with a
-//! script it writes. So far there is the script, and the tools to work
-//! on it; every request is refused.
+//! script it writes. The script decides each request, or leaves it to its
+//! agent, or to another's.
 //!
 //! The program is an HTTP server on the container's loopback, at the
 //! port [`diverge_sdk::container_proxy::inside::port()`] names, and
@@ -10,7 +10,8 @@
 //! |---|---|---|
 //! | `POST /register` | the registration, once | [`register`] |
 //! | `POST /authorizer` | whether a request may be served | [`authorizer`] |
-//! | `/api` | the API, which has no endpoint yet | [`api`] |
+//! | `POST /api/authorizer` | the same, asked by way of the API | [`authorizer`] |
+//! | `/api` | the API, which has nothing else | [`api`] |
 //! | `/mcp` | the MCP server: the tools its agent calls | [`mcp`] |
 //!
 //! `--schema` prints the JSON Schema of the arguments it takes, which
@@ -26,9 +27,14 @@
 mod api;
 mod arguments;
 mod authorizer;
+mod civilization;
 mod confine;
 mod filter;
+mod line;
 mod mcp;
+mod peers;
+mod query;
+mod queue;
 mod register;
 mod run;
 mod script;
@@ -98,6 +104,7 @@ fn doors() -> axum::Router<state::Shared> {
     axum::Router::new()
         .route("/register", axum::routing::post(register::register))
         .route("/authorizer", axum::routing::post(authorizer::authorize))
+        .route(peers::PATH, axum::routing::post(authorizer::authorize))
         .route("/api", axum::routing::any(api::none))
         .route("/api/{*path}", axum::routing::any(api::none))
 }
@@ -149,15 +156,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_request_is_refused_and_the_api_has_nothing() {
+    async fn the_api_has_one_endpoint() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let address = listener.local_addr().expect("an address");
         tokio::spawn(async move { axum::serve(listener, doors().with_state(Arc::default())).await });
-        let question = r#"{"caller":{"type":"agent","template":"9f2c","index":2},"path":"info","request":{}}"#;
-        assert_eq!(asked(address, "POST /authorizer", question).await, (200, serde_json::json!({ "authorized": false, "message": "Switchboard-Authorizer does not authorize requests yet." })));
         for request in ["GET /api", "POST /api/authorize", "DELETE /api/a/b/c?d=e"] {
             let (status, body) = asked(address, request, "").await;
             assert_eq!((status, body["kind"].as_str()), (404, Some("not_found")), "{request}");
+        }
+        // Neither door answers before the registration.
+        for request in ["POST /authorizer", "POST /api/authorizer"] {
+            assert_eq!(asked(address, request, "{}").await.0, 503, "{request}");
         }
     }
 }

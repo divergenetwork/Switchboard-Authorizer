@@ -1,5 +1,5 @@
 //! What is kept, in the tool's database: the draft, the versions its
-//! agent saved, and which of them is the handler.
+//! agent saved, which of them is the handler, and the requests that wait.
 //!
 //! The proxy beside the program serves it Postgres on the loopback, in
 //! three scopes. One is used here: **`Instance`**, this tool's alone,
@@ -19,15 +19,21 @@
 //! 5. **The handler is a version, or there is none.** For as long as a
 //!    version is the handler, it is neither overwritten nor deleted: what
 //!    handles requests changes by choosing another, and by nothing else.
+//! 6. **A request is of one start.** Who waits for its answer is on a
+//!    connection to this program, so a start deletes what is there: see
+//!    [`queue`](crate::queue).
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use diverge_sdk::container_proxy::inside::{Client, Scope};
+use diverge_sdk::container_proxy::inside::register::request::Request;
+use diverge_sdk::container_proxy::inside::{Client, Scope, role_name};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row as _};
 use tokio::sync::OnceCell;
 
 /// The script before its agent writes one: rule 1.
-pub const STARTER: &str = "from switchboard import Approve, Deny, Queue\n\n\ndef authorize(caller, path, request):\n    return Queue()\n";
+pub const STARTER: &str = "from switchboard import Approve, Deny, Forward, Queue\n\n\ndef authorize(caller, path, request):\n    return Queue()\n";
 
 /// How many versions there may be: rule 4.
 pub const MOST: i64 = 100;
@@ -46,7 +52,19 @@ const SAVED: &str = "create table if not exists saved (version text primary key,
 
 /// Which version is the handler, in the one row there may be: rule 5. The
 /// database itself lets no version go that is named here.
-const HANDLER: &str = "create table if not exists handler (one boolean primary key default true check (one), version text not null references saved (version))";
+const HANDLER: &str = "create table if not exists handler (one boolean primary key default true check (one), version text not null references saved (version), timeout_seconds bigint not null)";
+
+/// The requests: rule 6. One with no `queued_at` is not in the queue. An id
+/// is never another request's, whatever start it is of.
+const REQUESTS: [&str; 4] = [
+    "create table if not exists requests (id bigint generated always as identity primary key, arrived_at timestamptz not null, queued_at timestamptz, caller json not null, path text not null, justification text, request json not null, error text)",
+    "create schema if not exists agent",
+    "create or replace view agent.requests with (security_barrier) as select id, arrived_at, queued_at, caller, path, justification, request, error from public.requests where queued_at is not null",
+    "delete from requests",
+];
+
+/// The role the agent's own SQL runs as: see [`query`](crate::query).
+const READER: &str = "reader";
 
 /// A version, without its text.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -61,10 +79,13 @@ pub struct Listed {
     pub same_as_draft: bool,
     /// Whether it is the handler.
     pub handler: bool,
+    /// The handler's time limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<i64>,
 }
 
 /// What a database's failure says.
-fn failed(error: sqlx::Error) -> String {
+pub fn failed(error: sqlx::Error) -> String {
     format!("the database could not be used: {error}")
 }
 
@@ -97,13 +118,19 @@ impl Store {
         Store { at: Some(url), instance: OnceCell::new() }
     }
 
+    /// Where a test's is.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn url(&self) -> Option<String> {
+        self.at.clone()
+    }
+
     /// This tool's database.
-    async fn instance(&self) -> Result<&PgPool, String> {
+    pub async fn instance(&self) -> Result<&PgPool, String> {
         self.instance
             .get_or_try_init(|| async {
                 let url = self.at.clone().unwrap_or_else(|| Client::default().postgres_url(Scope::Instance));
                 let pool = PgPoolOptions::new().max_connections(4).connect(&url).await?;
-                for table in [DRAFT, SAVED, HANDLER] {
+                for table in [DRAFT, SAVED, HANDLER].into_iter().chain(REQUESTS) {
                     let mut attempt = 1;
                     loop {
                         match sqlx::query(table).execute(&pool).await {
@@ -117,6 +144,15 @@ impl Store {
             })
             .await
             .map_err(failed)
+    }
+
+    /// Where the agent's own SQL is run, and its role's name in the database.
+    pub fn reader(&self, registered: &Request) -> Result<(String, String), String> {
+        match &self.at {
+            None => Ok((Client::default().postgres_url_as(Scope::Instance, READER), role_name(registered, Scope::Instance, READER).map_err(|error| error.to_string())?)),
+            // A test's, whose role is made by `fresh`.
+            Some(url) => Ok((url.replace("//test@", "//switchboard_reader@"), "switchboard_reader".to_string())),
+        }
     }
 
     /// The draft: rule 1.
@@ -174,16 +210,19 @@ impl Store {
         })
     }
 
-    /// Which version is the handler, if one is.
-    async fn handler(&self) -> Result<Option<String>, String> {
-        sqlx::query_scalar("select version from handler").fetch_optional(self.instance().await?).await.map_err(failed)
+    /// The handler's script and its time limit, if there is a handler.
+    pub async fn handler(&self) -> Result<Option<(String, Duration)>, String> {
+        let handler: Option<(String, i64)> = sqlx::query_as("select script, timeout_seconds from handler join saved using (version)").fetch_optional(self.instance().await?).await.map_err(failed)?;
+        Ok(handler.map(|(script, seconds)| (script, Duration::from_secs(seconds as u64))))
     }
 
-    /// Make `version` the handler, and answer which one was.
-    pub async fn handle(&self, version: &str) -> Result<Option<String>, String> {
+    /// Make `version` the handler, which may take `limit`, and answer which
+    /// one was.
+    pub async fn handle(&self, version: &str, limit: Duration) -> Result<Option<String>, String> {
         named(version)?;
-        let before = self.handler().await?;
-        let set = sqlx::query("insert into handler (version) select version from saved where version = $1 on conflict (one) do update set version = excluded.version").bind(version).execute(self.instance().await?).await.map_err(failed)?;
+        let instance = self.instance().await?;
+        let before = sqlx::query_scalar("select version from handler").fetch_optional(instance).await.map_err(failed)?;
+        let set = sqlx::query("insert into handler (version, timeout_seconds) select version, $2 from saved where version = $1 on conflict (one) do update set version = excluded.version, timeout_seconds = excluded.timeout_seconds").bind(version).bind(limit.as_secs() as i64).execute(instance).await.map_err(failed)?;
         match set.rows_affected() {
             0 => Err(absent(version)),
             _ => Ok(before),
@@ -198,8 +237,11 @@ impl Store {
 
     /// Every version, the last saved first.
     pub async fn list(&self) -> Result<Vec<Listed>, String> {
-        let rows = sqlx::query("select version, saved_at, octet_length(script)::bigint as bytes, script = coalesce((select script from draft), $1) as same, exists (select from handler where handler.version = saved.version) as handler from saved order by saved_at desc, version").bind(STARTER).fetch_all(self.instance().await?).await.map_err(failed)?;
-        rows.iter().map(|row| Ok(Listed { version: row.try_get("version").map_err(failed)?, saved_at: row.try_get("saved_at").map_err(failed)?, bytes: row.try_get("bytes").map_err(failed)?, same_as_draft: row.try_get("same").map_err(failed)?, handler: row.try_get("handler").map_err(failed)? })).collect()
+        let rows = sqlx::query("select version, saved_at, octet_length(script)::bigint as bytes, script = coalesce((select script from draft), $1) as same, (select timeout_seconds from handler where handler.version = saved.version) as timeout_seconds from saved order by saved_at desc, version").bind(STARTER).fetch_all(self.instance().await?).await.map_err(failed)?;
+        rows.iter().map(|row| {
+            let timeout_seconds: Option<i64> = row.try_get("timeout_seconds").map_err(failed)?;
+            Ok(Listed { version: row.try_get("version").map_err(failed)?, saved_at: row.try_get("saved_at").map_err(failed)?, bytes: row.try_get("bytes").map_err(failed)?, same_as_draft: row.try_get("same").map_err(failed)?, handler: timeout_seconds.is_some(), timeout_seconds })
+        }).collect()
     }
 }
 
@@ -212,6 +254,7 @@ pub async fn fresh(what: &str) -> Option<String> {
     let admin = PgPool::connect(&format!("{url}/postgres")).await.expect("the server");
     let name = format!("switchboard_{what}_{}", std::process::id());
     sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}"))).execute(&admin).await.expect("a database");
+    let _ = sqlx::query("create role switchboard_reader login").execute(&admin).await;
     Some(format!("{url}/{name}"))
 }
 
@@ -272,12 +315,15 @@ mod tests {
     async fn the_handler_is_held() {
         let Some(url) = fresh("handler").await else { return };
         let store = Store::at(url.clone());
-        assert!(store.handle("v1").await.expect_err("not there").contains("no version"));
+        assert!(store.handle("v1", Duration::from_secs(5)).await.expect_err("not there").contains("no version"));
         assert!(store.unhandle().await.is_err());
         for version in ["v1", "v2"] {
             store.save(version, version, false).await.expect("saved");
         }
-        assert_eq!(store.handle("v1").await, Ok(None));
+        assert_eq!(store.handle("v1", Duration::from_secs(5)).await, Ok(None));
+        assert_eq!(store.handler().await, Ok(Some(("v1".to_string(), Duration::from_secs(5)))));
+        assert_eq!(store.handle("v1", Duration::from_secs(7)).await, Ok(Some("v1".to_string())));
+        assert_eq!(store.list().await.expect("listed").iter().map(|one| one.timeout_seconds).collect::<Vec<_>>(), [None, Some(7)]);
         // Neither overwritten nor deleted, here or at another start.
         let store = Store::at(url);
         assert!(store.save("v1", "x", true).await.expect_err("held").contains("is the handler"));
@@ -287,15 +333,15 @@ mod tests {
         // The database holds it by itself.
         assert!(sqlx::query("delete from saved").execute(store.instance().await.expect("the database")).await.is_err());
         // One that is not there takes nobody's place.
-        assert!(store.handle("v3").await.is_err());
+        assert!(store.handle("v3", Duration::from_secs(5)).await.is_err());
         let handlers = async || store.list().await.expect("listed").into_iter().filter(|one| one.handler).map(|one| one.version).collect::<Vec<_>>();
         assert_eq!(handlers().await, ["v1"]);
         // Another in its place, and it is let go.
-        assert_eq!((store.handle("v2").await, store.handle("v2").await), (Ok(Some("v1".to_string())), Ok(Some("v2".to_string()))));
+        assert_eq!((store.handle("v2", Duration::from_secs(5)).await, store.handle("v2", Duration::from_secs(5)).await), (Ok(Some("v1".to_string())), Ok(Some("v2".to_string()))));
         assert_eq!(handlers().await, ["v2"]);
         assert_eq!((store.save("v1", "x", true).await, store.delete("v1").await), (Ok(()), Ok(())));
         assert!(store.delete("v2").await.is_err());
         assert_eq!(store.unhandle().await.as_deref(), Ok("v2"));
-        assert_eq!((handlers().await.len(), store.delete("v2").await), (0, Ok(())));
+        assert_eq!((handlers().await.len(), store.handler().await, store.delete("v2").await), (0, Ok(None), Ok(())));
     }
 }

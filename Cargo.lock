@@ -2767,6 +2767,7 @@ dependencies = [
  "axum",
  "chrono",
  "diverge-sdk",
+ "futures-util",
  "imara-diff",
  "landlock",
  "libc",

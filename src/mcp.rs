@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use diverge_sdk::civilization::creator::Creator;
+use diverge_sdk::shared::containers::authorizer::response::Answer;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -18,12 +20,13 @@ use serde_json::{Value, json};
 
 use crate::NAME;
 use crate::filter::{self, Grep, Program, Rewrite};
-use crate::run;
+use crate::run::{self, Question};
+use crate::{query, queue};
 use crate::script::{self, Edit};
 use crate::state::{Shared, State};
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 12] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version", "set_handler", "clear_handler"];
+const NAMES: [&str; 17] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version", "test_script", "set_handler", "clear_handler", "sql_query", "sql_schema", "approve_request", "deny_request"];
 
 /// `read_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -65,13 +68,67 @@ struct Save {
     overwrite: bool,
 }
 
-/// The parameters of `load_script_version`, `delete_script_version` and
-/// `set_handler`.
+/// `load_script_version`'s and `delete_script_version`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Named {
     /// The version's name.
     version: String,
+}
+
+/// `test_script`'s parameters: what a script is asked, and its limit.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Test {
+    /// Who makes the request:
+    /// `{"type":"agent","template":"<agent template id>","index":0}`,
+    /// `{"type":"client","identity":{"issuer":"…","subject":"…"}}`, or
+    /// `{"type":"tool","template":"<tool template id>","owner":"template"}`.
+    caller: JsonObject,
+    /// The request's path, as `agents/message`.
+    path: String,
+    /// The request's body.
+    request: JsonObject,
+    /// How long it may run, in seconds: 1 to 120.
+    timeout_seconds: u64,
+}
+
+/// `set_handler`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Handler {
+    /// The version's name.
+    version: String,
+    /// How long it may take to decide a request, in seconds: 1 to 120. One it
+    /// does not decide in that time is queued.
+    timeout_seconds: u64,
+}
+
+/// `sql_query`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Sql {
+    /// The statement.
+    sql: String,
+}
+
+/// `approve_request`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Approved {
+    /// The request's id.
+    id: i64,
+}
+
+/// `deny_request`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Denied {
+    /// The request's id.
+    id: i64,
+    /// What its caller is told: why, or what it may do instead.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// The parameters of a tool that takes none.
@@ -85,7 +142,7 @@ fn all() -> Vec<Tool> {
         tool::<Read>("read_script", "Read your draft, or a range of its lines, as it is: with no line numbers. `grep_script` with `[\"-n\", \"\"]` shows them."),
         tool::<Write>(
             "write_script",
-            "Replace your whole draft, the script you work on. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. A change that is not valid Python is refused.",
+            "Replace your whole draft, the script you work on. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)`, `Queue()`, to decide it yourself, or `Forward(template, index, relay=None)`, to let another agent decide, imported from `switchboard`. It has no network and no files, and starts no process. A change that is not valid Python is refused.",
         ),
         tool::<Edits>("edit_script", "Replace, insert and delete lines of your draft by their numbers. All of the edits are made, or none. Answers what changed."),
         tool::<Grep>("grep_script", "Run GNU grep on your draft: `[\"-n\", \"\"]` shows every line with its number. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
@@ -95,8 +152,13 @@ fn all() -> Vec<Tool> {
         tool::<Save>("save_script_version", "Save a copy of your draft as a version. The handler cannot be overwritten. Nothing is saved by itself: save before a change you may want to undo. At most 100 are kept."),
         tool::<Named>("load_script_version", "Replace your draft with a version you saved. What the draft was is lost, unless it is saved."),
         tool::<Named>("delete_script_version", "Delete a version you saved. The draft stays as it is. The handler cannot be deleted."),
-        tool::<Named>("set_handler", "Make a version you saved the handler: the script that decides requests. While it is, it cannot be overwritten or deleted, so to change what decides, save another version and make that the handler. Requests are not handled yet: every one is refused, whatever the handler."),
-        tool::<Nothing>("clear_handler", "Leave no handler. Every request is refused while there is none."),
+        tool::<Test>("test_script", "Run your draft on a request you make up, and see what it decides, what it prints and how it fails. Nothing comes of what it decides: nothing is queued or forwarded."),
+        tool::<Handler>("set_handler", "Make a version you saved the handler: the script that decides requests. Where it fails or runs out of time, the request is queued for you with the error. While it is the handler it cannot be overwritten or deleted: to change what decides, save another version and make that the handler."),
+        tool::<Nothing>("clear_handler", "Leave no handler. Every request is then queued for you."),
+        tool::<Sql>("sql_query", "Run one read-only SQL statement, in PostgreSQL's syntax, over `requests`, the requests that wait for you to decide them: `select id, caller, path, justification, error from requests order by id`. `sql_schema` shows its columns. Answers at most 1000 rows, and `truncated`, true where there were more. A statement still running after 5 minutes is ended."),
+        tool::<Nothing>("sql_schema", "The table `sql_query` reads, as SQL."),
+        tool::<Approved>("approve_request", "Approve a request that waits for you: it is served."),
+        tool::<Denied>("deny_request", "Deny a request that waits for you: it is not served, and its caller is told `message`."),
     ]
 }
 
@@ -189,19 +251,55 @@ async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Valu
             state.store.delete(&asked.version).await?;
             json!(format!("The version {:?} is deleted.", asked.version))
         }
+        "test_script" => {
+            let asked: Test = parameters(arguments)?;
+            let limit = run::limit(asked.timeout_seconds, run::DECIDING)?;
+            serde_json::from_value::<Creator>(Value::Object(asked.caller.clone())).map_err(|error| format!("`caller` is not one a civilization states: {error}"))?;
+            let raw = |value: &JsonObject| serde_json::value::to_raw_value(value).map_err(|error| error.to_string());
+            let question = Question { caller: raw(&asked.caller)?, path: asked.path, request: raw(&asked.request)? };
+            let decided = state.runner.decide(&state.store.draft().await?, &question, limit).await;
+            let mut said = match decided.decision {
+                Ok(decision) => serde_json::to_value(decision).map_err(|error| error.to_string())?,
+                Err(error) => json!({ "error": error }),
+            };
+            if !decided.printed.is_empty() {
+                said["printed"] = json!(decided.printed);
+            }
+            said
+        }
         "set_handler" => {
-            let asked: Named = parameters(arguments)?;
+            let asked: Handler = parameters(arguments)?;
+            let limit = run::limit(asked.timeout_seconds, run::DECIDING)?;
             let _changing = state.changing.lock().await;
-            json!(match state.store.handle(&asked.version).await? {
-                Some(before) if before == asked.version => format!("The version {before:?} is the handler already."),
-                Some(before) => format!("The version {:?} is the handler, in place of {before:?}.", asked.version),
-                None => format!("The version {:?} is the handler.", asked.version),
+            let within = format!("with a time limit of {} seconds", asked.timeout_seconds);
+            json!(match state.store.handle(&asked.version, limit).await? {
+                Some(before) if before != asked.version => format!("The version {:?} is the handler, {within}, in place of {before:?}.", asked.version),
+                _ => format!("The version {:?} is the handler, {within}.", asked.version),
             })
         }
         "clear_handler" => {
             let Nothing {} = parameters(arguments)?;
             let _changing = state.changing.lock().await;
             json!(format!("There is no handler now. It was {:?}.", state.store.unhandle().await?))
+        }
+        "sql_query" => {
+            let asked: Sql = parameters(arguments)?;
+            let own = state.own.get().ok_or("the tool is not registered yet")?;
+            json!(state.reader.run(&state.store, &own.registered, &asked.sql).await?)
+        }
+        "sql_schema" => {
+            let Nothing {} = parameters(arguments)?;
+            json!(query::SCHEMA)
+        }
+        "approve_request" => {
+            let asked: Approved = parameters(arguments)?;
+            queue::decide(state, asked.id, Answer { authorized: true, message: None }).await?;
+            json!(format!("The request {} is approved.", asked.id))
+        }
+        "deny_request" => {
+            let asked: Denied = parameters(arguments)?;
+            queue::decide(state, asked.id, Answer { authorized: false, message: asked.message }).await?;
+            json!(format!("The request {} is denied.", asked.id))
         }
         _ => return Err(format!("there is no tool named {name}")),
     })

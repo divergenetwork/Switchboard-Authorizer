@@ -9,7 +9,8 @@ use diverge_sdk::shared::containers::request::Which;
 use serde_json::{Value, json};
 
 use crate::arguments::Arguments;
-use crate::state::Shared;
+use crate::line::Line;
+use crate::state::{Own, Shared};
 
 /// The agent a registration says this tool is of. It is one agent's
 /// own, which is what its image's scope, `instance`, makes every tool of
@@ -29,11 +30,11 @@ fn agent(request: &Request) -> Result<key::Agent, String> {
 /// 4. Otherwise `204`.
 pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     // Rule 1.
-    serde_json::from_value::<Arguments>(request.arguments.clone()).map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({ "kind": "arguments", "error": error.to_string() }))))?;
+    let arguments = Arguments::read(request.arguments.clone()).map_err(|why| (StatusCode::BAD_REQUEST, Json(json!({ "kind": "arguments", "error": why }))))?;
     // Rule 2.
     let agent = agent(&request).map_err(|why| (StatusCode::BAD_REQUEST, Json(json!({ "kind": "owner", "error": why }))))?;
     // Rule 3.
-    if state.agent.set(agent).is_err() {
+    if state.own.set(Own { registered: request, agent, line: Line::new(arguments.concurrency) }).is_err() {
         return Err((StatusCode::CONFLICT, Json(json!({ "kind": "registered", "error": "already registered, and it never changes" }))));
     }
     // Rule 4.
@@ -45,7 +46,7 @@ mod tests {
     use super::*;
 
     fn registration(which: Value) -> Request {
-        let mut request = json!({ "arguments": {}, "template": "77aa", "image": { "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "references": [] }, "kind": "tool" });
+        let mut request = json!({ "arguments": { "concurrency": 1 }, "template": "77aa", "image": { "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "references": [] }, "kind": "tool" });
         request.as_object_mut().expect("an object").extend(which.as_object().expect("an object").clone());
         serde_json::from_value(request).expect("a registration")
     }
