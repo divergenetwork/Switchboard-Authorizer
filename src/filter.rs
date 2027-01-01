@@ -29,6 +29,9 @@ use crate::confine::Order;
 use crate::run::{self, Ran, Runner};
 use crate::script;
 
+/// The longest one may run, in seconds.
+const LONGEST: u64 = 60;
+
 /// `grep_script`'s parameters.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +111,8 @@ impl Program {
             arguments: sandbox.into_iter().chain(arguments.iter().cloned()).collect(),
             environment: vec![("LANG".to_string(), "C.UTF-8".to_string())],
             directory: PathBuf::from("/"),
-            account: run::ACCOUNT,
+            // The lane that runs it puts its own here.
+            account: (0, 0),
             read: self.libraries().iter().map(PathBuf::from).collect(),
             execute: vec![program, run::loader()],
             memory: run::MEMORY,
@@ -168,7 +172,7 @@ fn ended(program: Program, ran: Ran) -> Result<Wrote, String> {
 
 /// Run `program` on `text`.
 pub async fn run(runner: &Runner, program: Program, text: &str, arguments: &[String], timeout_seconds: u64) -> Result<Wrote, String> {
-    let limit = run::limit(timeout_seconds)?;
+    let limit = run::limit(timeout_seconds, LONGEST)?;
     if arguments.iter().any(|argument| argument.contains('\0')) {
         return Err("an argument has no null character in it".to_string());
     }

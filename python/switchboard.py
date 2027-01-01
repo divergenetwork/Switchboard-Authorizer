@@ -29,3 +29,26 @@ class Queue:
 
     def __repr__(self):
         return "Queue()"
+
+
+class Forward:
+    """The request is put to another agent's Switchboard-Authorizer, and
+    what that answers is the answer. The agent is named by its template and
+    its index, and, on another civilization, the `relay` to it: a list of
+    civilization ids."""
+
+    def __init__(self, template, index, relay=None):
+        if not isinstance(template, str):
+            raise TypeError("the template of a Forward is text, not %s" % type(template).__name__)
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("the index of a Forward is a whole number, not %s" % type(index).__name__)
+        if not 0 <= index < 2**64:
+            raise ValueError("the index of a Forward is not %d" % index)
+        if relay is not None and not (isinstance(relay, (list, tuple)) and all(isinstance(hop, str) for hop in relay)):
+            raise TypeError("the relay of a Forward is a list of civilization ids")
+        self.template = template
+        self.index = index
+        self.relay = None if relay is None else list(relay)
+
+    def __repr__(self):
+        return "Forward(%r, %r, relay=%r)" % (self.template, self.index, self.relay)

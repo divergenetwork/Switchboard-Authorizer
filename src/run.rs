@@ -7,12 +7,13 @@
 //!    so nothing of it is on the disk. What it prints goes where its
 //!    errors go, and is never a part of the answer.
 //! 2. **Checking compiles it and runs none of it.**
-//! 3. **A trial has a time limit**, which the call states: [`LONGEST`]
+//! 3. **Deciding has a time limit**, which the agent states: [`DECIDING`]
 //!    seconds at most. A script that reaches it is ended.
 //! 4. **What it printed is answered by its two ends**, the first
 //!    [`HEAD`] bytes and the last [`TAIL`].
-//! 5. **One runs at a time**, and the next waits for it. They are all of
-//!    one account, and the launcher ends whatever is of it.
+//! 5. **One runs at a time in each lane**, and the next waits for it. A
+//!    lane's are all of one account, which is no other lane's: the launcher
+//!    ends whatever is of it.
 //! 6. **A call that goes away ends its script**, and the next still
 //!    waits until it is gone.
 
@@ -21,18 +22,17 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(all(test, target_os = "linux"))]
-use diverge_sdk::civilization::creator::Creator;
-#[cfg(all(test, target_os = "linux"))]
-use serde::Deserialize;
+use diverge_sdk::shared::relay::Relay;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::confine::Order;
 
-/// The longest anything may run that states a limit, in seconds: rule 3.
-const LONGEST: u64 = 60;
+/// The longest a script may take to decide, in seconds: rule 3.
+pub const DECIDING: u64 = 120;
 
 /// How much of the start of what a script printed is answered: rule 4.
 const HEAD: usize = 10_000;
@@ -46,9 +46,9 @@ const ANSWER: u64 = 1024 * 1024;
 /// How much memory a script may have, in bytes, Python's own included.
 pub const MEMORY: u64 = 64 * 1024 * 1024;
 
-/// The account a script runs as, by its user and its group: the
-/// `Containerfile` makes it.
-pub const ACCOUNT: (u32, u32) = (61234, 61234);
+/// The account of the first lane, by its user and its group, which are one
+/// number. Each other lane's is the next: rule 5.
+const ACCOUNT: u32 = 61234;
 
 /// Where what starts a script is, and the module it imports.
 const LIBRARY: &str = "/usr/local/lib/switchboard";
@@ -56,23 +56,50 @@ const LIBRARY: &str = "/usr/local/lib/switchboard";
 /// The image's Python.
 const PYTHON: &str = "/usr/bin/python3";
 
-/// A question, and how long it may take. No tool asks one yet, and the
-/// tests do.
-#[cfg(all(test, target_os = "linux"))]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Test {
-    /// Who makes the request, as the civilization states it:
-    /// `{"type":"agent","template":"<agent template id>","index":0}`,
-    /// `{"type":"client","identity":{"issuer":"…","subject":"…"}}`, or
-    /// `{"type":"tool","template":"<tool template id>","owner":"template"}`.
-    pub caller: Map<String, Value>,
-    /// The request's path, as `agents/message`.
+/// What a script is asked, and the body of a request to either door, as the
+/// civilization writes it. What is in it is passed on as it was written.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Question {
+    /// Who makes the request.
+    pub caller: Box<RawValue>,
+    /// The request's path.
     pub path: String,
     /// The request's body.
-    pub request: Map<String, Value>,
-    /// How long it may run, in seconds: 1 to 60.
-    pub timeout_seconds: u64,
+    pub request: Box<RawValue>,
+}
+
+/// What a script decided.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum Decision {
+    /// The request is to be served.
+    Approve,
+    /// It is to be refused, and the caller told `message`.
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// It is to wait for the agent.
+    Queue,
+    /// It is to be put to another agent's Switchboard-Authorizer.
+    Forward {
+        /// The agent's template, by id.
+        template: String,
+        /// Its index.
+        index: u64,
+        /// The civilizations it is reached through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Relay>,
+    },
+}
+
+/// What came of asking a script.
+#[derive(Debug)]
+pub struct Decided {
+    /// What it decided, or why it decided nothing.
+    pub decision: Result<Decision, String>,
+    /// What it printed: rule 4.
+    pub printed: String,
 }
 
 /// What a script printed, as it is kept: rule 4.
@@ -127,11 +154,11 @@ pub struct Ran {
     pub code: Option<i32>,
 }
 
-/// The limit a call states, in seconds: rule 3.
-pub fn limit(seconds: u64) -> Result<Duration, String> {
-    match (1..=LONGEST).contains(&seconds) {
+/// The limit a call states, in seconds, which is `longest` at most.
+pub fn limit(seconds: u64, longest: u64) -> Result<Duration, String> {
+    match (1..=longest).contains(&seconds) {
         true => Ok(Duration::from_secs(seconds)),
-        false => Err(format!("`timeout_seconds` is from 1 to {LONGEST}, and {seconds} is not")),
+        false => Err(format!("`timeout_seconds` is from 1 to {longest}, and {seconds} is not")),
     }
 }
 
@@ -140,9 +167,12 @@ pub fn loader() -> PathBuf {
     PathBuf::from(format!("/lib/ld-musl-{}.so.1", std::env::consts::ARCH))
 }
 
-/// What runs scripts: rule 5.
+/// What runs scripts, one lane of it: rule 5. The default is the first.
 #[derive(Default)]
-pub struct Runner(Arc<Mutex<()>>);
+pub struct Runner {
+    held: Arc<Mutex<()>>,
+    lane: u32,
+}
 
 /// The order a script is run by.
 async fn ordered() -> Result<Order, String> {
@@ -153,7 +183,7 @@ async fn ordered() -> Result<Order, String> {
         arguments,
         environment: vec![("LANG".to_string(), "C.UTF-8".to_string())],
         directory: PathBuf::from(LIBRARY),
-        account: ACCOUNT,
+        account: (ACCOUNT, ACCOUNT),
         read: ["/usr/lib", "/lib", LIBRARY, "/dev/urandom", "/dev/random", "/dev/zero"].iter().map(PathBuf::from).collect(),
         execute: vec![python, loader()],
         memory: MEMORY,
@@ -191,11 +221,18 @@ fn end(script: &mut tokio::process::Child) {
 }
 
 impl Runner {
-    /// Run `order` with `asked` as its input, to its end or to `limit`.
+    /// The lane `lane`, of which there is to be one.
+    pub fn lane(lane: u32) -> Runner {
+        Runner { held: Arc::default(), lane }
+    }
+
+    /// Run `order` with `asked` as its input, to its end or to `limit`, as
+    /// this lane's account, whatever the order says.
     pub async fn run(&self, order: &Order, asked: String, limit: Option<Duration>) -> Result<Ran, String> {
         // Rule 5.
-        let held = self.0.clone().lock_owned().await;
-        let order = serde_json::to_string(order).map_err(|error| error.to_string())?;
+        let held = self.held.clone().lock_owned().await;
+        let account = ACCOUNT + self.lane;
+        let order = serde_json::to_string(&Order { account: (account, account), ..order.clone() }).map_err(|error| error.to_string())?;
         let mut script = tokio::process::Command::new(launcher()?).arg("--launch").arg(order).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|error| format!("the script could not be run: {error}"))?;
         // Rule 6: it is waited for by a task of its own, which a caller
         // that goes away tells to end it.
@@ -257,27 +294,47 @@ impl Runner {
         }
     }
 
-    /// What `script` decides of the question.
-    #[cfg(all(test, target_os = "linux"))]
-    pub async fn test(&self, script: &str, asked: &Test) -> Result<Value, String> {
-        let limit = limit(asked.timeout_seconds)?;
-        serde_json::from_value::<Creator>(Value::Object(asked.caller.clone())).map_err(|error| format!("`caller` is not one a civilization states: {error}"))?;
-        let question = json!({ "caller": asked.caller, "path": asked.path, "request": asked.request });
-        let ran = self.run(&ordered().await?, json!({ "script": script, "question": question }).to_string(), Some(limit)).await?;
-        let mut said = match (serde_json::from_slice::<Map<String, Value>>(&ran.answer).ok(), ran.code) {
-            (_, None) => Map::from_iter([("timed_out".to_string(), json!(true))]),
-            (Some(answer), _) => answer,
-            (None, Some(code)) => Map::from_iter([("error".to_string(), json!(format!("the script ended without deciding, with the exit code {code}")))]),
+    /// What `script` decides of `question`, in `limit`: rule 3.
+    pub async fn decide(&self, script: &str, question: &Question, limit: Duration) -> Decided {
+        /// What `run.py` is given.
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            script: &'a str,
+            question: &'a Question,
+        }
+        /// What `run.py` answers where nothing was decided.
+        #[derive(Deserialize)]
+        struct Undecided {
+            error: Option<String>,
+            syntax: Option<Wrong>,
+        }
+        #[derive(Deserialize)]
+        struct Wrong {
+            line: Option<u64>,
+            message: String,
+        }
+        let run = async {
+            let asked = serde_json::to_string(&Asked { script, question }).map_err(|error| error.to_string())?;
+            self.run(&ordered().await?, asked, Some(limit)).await
         };
-        for member in ["error", "message"] {
-            if let Some(Value::String(text)) = said.get_mut(member) {
-                *text = ends(text);
-            }
-        }
-        if !ran.printed.is_empty() {
-            said.insert("output".to_string(), json!(ran.printed));
-        }
-        Ok(Value::Object(said))
+        let ran = match run.await {
+            Ok(ran) => ran,
+            Err(why) => return Decided { decision: Err(why), printed: String::new() },
+        };
+        let decision = match ran.code {
+            None => Err(format!("the script reached its time limit, {} seconds, and was ended", limit.as_secs())),
+            Some(code) => serde_json::from_slice::<Decision>(&ran.answer).map_err(|unread| match serde_json::from_slice::<Undecided>(&ran.answer) {
+                Ok(Undecided { error: Some(error), .. }) => ends(&error),
+                Ok(Undecided { syntax: Some(Wrong { line, message }), .. }) => match line {
+                    Some(line) => format!("the script is not Python. Line {line}: {message}"),
+                    None => format!("the script is not Python: {message}"),
+                },
+                // A relay that is none is read here, and not by the script.
+                Ok(_) => format!("what the script decided could not be read: {unread}"),
+                Err(_) => format!("the script ended without deciding, with the exit code {code}"),
+            }),
+        };
+        Decided { decision, printed: ran.printed }
     }
 }
 
@@ -310,12 +367,22 @@ mod confined {
         std::env::var("SWITCHBOARD_TEST_LAUNCHER").is_ok()
     }
 
-    fn question(timeout_seconds: u64) -> Test {
-        serde_json::from_value(json!({ "caller": { "type": "agent", "template": "9f2c", "index": 2 }, "path": "agents/message", "request": { "text": "hé", "large": 12345678901234567u64 }, "timeout_seconds": timeout_seconds })).expect("a question")
+    fn question() -> Question {
+        serde_json::from_str(r#"{"caller":{"type":"agent","template":"9f2c","index":2},"path":"agents/message","request":{"text":"hé","large":123456789012345678901234567890}}"#).expect("a question")
+    }
+
+    async fn on(runner: &Runner, script: &str, seconds: u64) -> Value {
+        let decided = runner.decide(script, &question(), Duration::from_secs(seconds)).await;
+        let mut said = match decided.decision {
+            Ok(decision) => serde_json::to_value(decision).expect("JSON"),
+            Err(error) => json!({ "error": error }),
+        };
+        said["output"] = json!(decided.printed);
+        said
     }
 
     async fn asked(script: &str) -> Value {
-        Runner::default().test(script, &question(30)).await.expect("run")
+        on(&Runner::default(), script, 30).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -324,10 +391,19 @@ mod confined {
             return;
         }
         assert_eq!(asked(STARTER).await["decision"], "queue");
-        let said = asked("import json, re, dataclasses, datetime\nfrom switchboard import *\ndef authorize(caller, path, request):\n    print('seen', path, request['text'])\n    assert caller == {'type': 'agent', 'template': '9f2c', 'index': 2} and request['large'] == 12345678901234567\n    return Deny('no\\nway')\n").await;
+        let said = asked("import json, re, dataclasses, datetime\nfrom switchboard import *\ndef authorize(caller, path, request):\n    print('seen', path, request['text'])\n    assert caller == {'type': 'agent', 'template': '9f2c', 'index': 2} and request['large'] == 123456789012345678901234567890\n    return Deny('no\\nway')\n").await;
         assert_eq!((said["decision"].clone(), said["message"].clone(), said["output"].clone()), (json!("deny"), json!("no\nway"), json!("seen agents/message hé\n")), "{said}");
         assert_eq!(asked("import switchboard\nauthorize = lambda *asked: switchboard.Approve()\n").await["decision"], "approve");
+        let forward = async |with: &str| asked(&format!("from switchboard import *\ndef authorize(*asked):\n    return Forward({with})\n")).await;
+        assert_eq!(forward("'9f2c', 3").await, json!({ "decision": "forward", "template": "9f2c", "index": 3, "output": "" }));
+        assert_eq!(forward("'9f2c', 2**64 - 1, relay=['7Kq']").await, json!({ "decision": "forward", "template": "9f2c", "index": u64::MAX, "relay": ["7Kq"], "output": "" }));
+        assert!(forward("'9f2c', 3, relay=[]").await.get("relay").is_none());
+        for (with, why) in [("3, 3", "is text, not int"), ("'a', '3'", "whole number"), ("'a', True", "whole number"), ("'a', -1", "is not -1"), ("'a', 1, 'b'", "list of civilization ids"), ("'a', 1, ['no id!']", "could not be read"), ("'a'", "missing 1 required")] {
+            let said = forward(with).await;
+            assert!(said["error"].as_str().is_some_and(|error| error.contains(why)), "{with}: {said}");
+        }
         for (script, why) in [
+            ("x = (\n", "is not Python. Line 1"),
             ("x = 1\n", "defines no function"),
             ("def authorize(caller, path, request):\n    return True\n", "returned True"),
             ("from switchboard import Approve\ndef authorize(caller, path, request):\n    return Approve\n", "is to return Approve()"),
@@ -369,16 +445,49 @@ mod confined {
         }
         let runner = Arc::new(Runner::default());
         let began = Instant::now();
-        let said = runner.test("while True: pass\n", &question(1)).await.expect("run");
-        assert_eq!(said["timed_out"], true);
+        let said = on(&runner, "print('begun')\nwhile True: pass\n", 1).await;
+        assert!(said["error"].as_str().is_some_and(|error| error.contains("time limit, 1 seconds")) && said["output"] == "begun\n", "{said}");
         // A call that goes away ends its script, and the next is run.
         let (other, held) = (runner.clone(), tokio::time::Duration::from_millis(500));
-        let call = tokio::spawn(async move { other.test("while True: pass\n", &question(60)).await });
+        let call = tokio::spawn(async move { on(&other, "while True: pass\n", 60).await });
         tokio::time::sleep(held).await;
         call.abort();
-        assert_eq!(runner.test(STARTER, &question(30)).await.expect("run")["decision"], "queue");
+        assert_eq!(on(&runner, STARTER, 30).await["decision"], "queue");
         assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
-        assert!(runner.test(STARTER, &question(0)).await.is_err() && runner.test(STARTER, &question(61)).await.is_err());
+    }
+
+    /// Rule 5: what ends a lane's scripts ends no other lane's, and no other
+    /// lane's launcher, though many end at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lanes_are_apart() {
+        if !ready() {
+            return;
+        }
+        let long = tokio::spawn(async {
+            let script = "import os, time\nfrom switchboard import *\ndef authorize(*asked):\n    time.sleep(12)\n    return Deny(str(os.getuid()))\n";
+            on(&Runner::lane(9), script, 60).await
+        });
+        let lanes = (1..=6).map(|lane| {
+            tokio::spawn(async move {
+                let runner = Runner::lane(lane);
+                let script = format!("import os, signal\nfrom switchboard import *\ndef authorize(*asked):\n    for other in range(61234, 61244):\n        try: os.setuid(other)\n        except PermissionError: continue\n        assert other == {}\n    try: os.kill(-1, signal.SIGKILL)\n    except (PermissionError, ProcessLookupError): pass\n    return Approve()\n", ACCOUNT + lane);
+                let mut ran = 0;
+                let began = Instant::now();
+                while began.elapsed() < Duration::from_secs(10) {
+                    let said = on(&runner, &script, 30).await;
+                    assert_eq!(said["decision"], "approve", "lane {lane}, run {ran}: {said}");
+                    ran += 1;
+                }
+                ran
+            })
+        });
+        let mut ran = 0;
+        for lane in lanes.collect::<Vec<_>>() {
+            ran += lane.await.expect("every one ran");
+        }
+        println!("{ran} scripts in six lanes");
+        assert!(ran > 30);
+        assert_eq!(long.await.expect("ran")["message"], "61243");
     }
 
     /// What a script that is shut in tries, every one refused.

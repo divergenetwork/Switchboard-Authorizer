@@ -111,8 +111,11 @@ mod linux {
     /// How many descriptors a script may have open.
     const OPEN: u64 = 64;
 
-    /// An account that nothing runs as.
-    const NOBODY: u32 = 61235;
+    /// How far from a script's account is the one its launcher is of while
+    /// it acts as it. Nothing runs as that, and it is each account's own:
+    /// were it one for all, two launchers that end their scripts at the same
+    /// moment would signal one another.
+    const APART: u32 = 1000;
 
     /// Why a step failed, with what it was doing.
     fn failed(what: &str) -> impl Fn(nix::errno::Errno) -> String + '_ {
@@ -136,12 +139,12 @@ mod linux {
     /// 3. **None can signal back.** What it is of, and what it was, are not
     ///    the account.
     fn killed(user: u32) -> Result<(), String> {
-        if user == 0 || user == NOBODY {
+        if user == 0 {
             return Err("a script is not run as root".to_string());
         }
         let root = Uid::from_raw(0);
         // Rules 2 and 3.
-        setresuid(Uid::from_raw(NOBODY), Uid::from_raw(user), root).map_err(failed("the script's account could not be acted as"))?;
+        setresuid(Uid::from_raw(user + APART), Uid::from_raw(user), root).map_err(failed("the script's account could not be acted as"))?;
         // Rule 1.
         let told = match kill(Pid::from_raw(-1), Signal::SIGKILL) {
             // There was none.

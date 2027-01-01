@@ -40,8 +40,9 @@ FROM docker.io/library/alpine@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db8
 # it, and have no sandbox mode.
 RUN apk add --no-cache python3 grep sed gawk
 
-# The account a script runs as: one with nothing. Its numbers are the
-# program's own, `ACCOUNT` in `run.rs`.
+# The account the first script runs as: one with nothing. Its numbers are
+# the program's own, `ACCOUNT` in `run.rs`. Scripts that run beside it are of
+# the numbers that follow, which need no name.
 RUN addgroup -g 61234 script \
     && adduser -D -H -u 61234 -G script -h / -s /sbin/nologin script
 

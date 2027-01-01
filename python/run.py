@@ -6,7 +6,8 @@ the script is to be run and not only checked, a `question` of `caller`,
 
 - `{"ok": true}`: the script compiles. Only where there is no question.
 - `{"syntax": {"line", "message"}}`: it does not.
-- `{"decision": "approve" | "deny" | "queue"}`, with a denial's `message`.
+- `{"decision": "approve" | "deny" | "queue" | "forward"}`, with a denial's
+  `message`, and a forward's `template`, `index` and `relay`.
 - `{"error": "..."}`: it decided nothing, and why.
 
 What the script prints goes where its errors go, and never into the
@@ -62,7 +63,12 @@ def decided(code, text, question):
         return {"decision": "deny", "message": str(decision.message)}
     if isinstance(decision, switchboard.Queue):
         return {"decision": "queue"}
-    return {"error": "`authorize` returned %.200r, and it is to return Approve(), Deny() or Queue()" % (decision,)}
+    if isinstance(decision, switchboard.Forward):
+        said = {"decision": "forward", "template": decision.template, "index": decision.index}
+        if decision.relay:
+            said["relay"] = decision.relay
+        return said
+    return {"error": "`authorize` returned %.200r, and it is to return Approve(), Deny(), Queue() or Forward()" % (decision,)}
 
 
 def main():
