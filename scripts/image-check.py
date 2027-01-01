@@ -37,11 +37,6 @@ def call(name, failed=False, **arguments):
     return result.get("structuredContent") or result["content"][0]["text"]
 
 
-def test(**more):
-    asked = {"caller": {"type": "agent", "template": "9f2c", "index": 2}, "path": "agents/delete", "request": {"justification": "why"}, "timeout_seconds": 20}
-    return call("test_script", **{**asked, **more})
-
-
 for attempt in range(100):
     try:
         post("/api", {})
@@ -60,43 +55,62 @@ tools = rpc("tools/list", {})["tools"]
 assert len(tools) == 9
 print("tools/list is %d bytes" % len(json.dumps(tools)))
 
-print(call("read_script"))
-assert test()["decision"] == "queue"
+def read():
+    """The active script, with its line numbers."""
+    return call("grep_script", arguments=["-n", ""], timeout_seconds=5)
 
+
+def versions():
+    return [(one["version"], one["same_as_active"]) for one in call("list_script_versions")["versions"]]
+
+
+starter = read()
+print(starter)
+assert "5:    return Queue()" in starter and versions() == []
+
+# Lines, by number.
 print(call("edit_script", edits=[
-    {"old_text": "    return Queue()", "new_text": "    if path == \"agents/delete\":\n        print(\"a deletion\")\n        return Deny(\"No deleting.\")\n    return Queue()"},
+    {"insert": {"after_line": 4, "text": "    if path == \"agents/delete\":\n        return Deny(\"No deleting.\")"}},
+    {"replace": {"start_line": 1, "end_line": 1, "text": "from switchboard import *"}},
+    {"delete": {"start_line": 2, "end_line": 2}},
 ]))
-said = test()
-assert (said["decision"], said["message"], said["output"]) == ("deny", "No deleting.", "a deletion\n"), said
-assert test(path="agents/list")["decision"] == "queue"
-add = ["4a\\\n    if path == \"agents/list\":\\\n        return Approve()"]
-shown = call("sed_script", arguments=add, timeout_seconds=5)
-assert shown.count("\n") == 10 and "return Approve()" in shown and call("read_script").startswith("Version 1."), shown
-print(call("sed_script", arguments=add, save=True, version=1, timeout_seconds=5))
-assert test(path="agents/list")["decision"] == "approve"
-assert "not 1" in call("sed_script", failed=True, arguments=["5d"], save=True, version=1, timeout_seconds=5)
-print(call("edit_script", failed=True, edits=[{"old_text": "    return Queue()", "new_text": "return Queue("}]))
-assert "at version 2" in call("write_script", failed=True, script=call("read_script") and "\r\n".join(line.split("\t", 1)[1] for line in call("read_script").splitlines()[1:]) + "\r\n")
+assert read().startswith("1:from switchboard import *\n2:\n3:def authorize"), read()
+print(call("edit_script", failed=True, edits=[{"replace": {"start_line": 5, "end_line": 5, "text": "return Queue("}}]))
+assert "no lines 9 to 9" in call("edit_script", failed=True, edits=[{"delete": {"start_line": 9, "end_line": 9}}])
+
+# Versions, saved and held to `overwrite`.
+assert "to overwrite" in call("save_script_version", failed=True, version="good", overwrite=True)
+print(call("save_script_version", version="good", overwrite=False))
+assert "already" in call("save_script_version", failed=True, version="good", overwrite=False)
+assert versions() == [("good", True)]
+good = read()
+
+# The three programs, shown and applied.
+add = ["3a\\\n    if path == \"agents/list\":\\\n        return Approve()"]
+assert "return Approve()" in call("sed_script", arguments=add, timeout_seconds=5) and read() == good
+print(call("sed_script", arguments=add, apply=True, timeout_seconds=5))
+assert versions() == [("good", False)]
 print(call("grep_script", arguments=["-nP", "return (?!Queue)\\w+\\("], timeout_seconds=5))
 print(call("awk_script", arguments=["/return/ { n++ } END { print n, \"returns\" }"], timeout_seconds=5))
-assert "printed nothing" in call("sed_script", failed=True, arguments=["-n", "/absent/p"], save=True, timeout_seconds=5)
-assert "would not be Python" in call("awk_script", failed=True, arguments=["{ print $1 }"], save=True, timeout_seconds=5)
-assert "changes nothing" in call("sed_script", failed=True, arguments=["s/absent/x/"], save=True, timeout_seconds=5)
+assert "printed nothing" in call("sed_script", failed=True, arguments=["-n", "/absent/p"], apply=True, timeout_seconds=5)
+assert "would not be Python" in call("awk_script", failed=True, arguments=["{ print $1 }"], apply=True, timeout_seconds=5)
+assert "changes nothing" in call("sed_script", failed=True, arguments=["s/absent/x/"], apply=True, timeout_seconds=5)
 print(call("sed_script", failed=True, arguments=["1e id"], timeout_seconds=5))
 print(call("awk_script", failed=True, arguments=["BEGIN { system(\"id\") }"], timeout_seconds=5))
-assert [version["version"] for version in call("list_script_versions")["versions"]] == [2, 1, 0]
-assert call("restore_script_version", version=0).startswith("Version 3.")
-assert test(path="agents/list")["decision"] == "queue" and test(path="agents/list", version=2)["decision"] == "approve"
-assert call("write_script", script="def authorize(*asked):\n    return [0] * (1 << 40)\n").startswith("Version 4.")
-print(test()["error"])
-# As much as a script may have, and then the tool is still there.
-call("write_script", script="def authorize(*asked):\n    held = []\n    while True:\n        held.append(bytearray(100000))\n")
-print(test()["error"])
-call("write_script", script="import switchboard\nauthorize = lambda *asked: switchboard.Approve()\n" + "# x\n" * 60000)
-said = test()
-assert said["decision"] == "approve"
-print("a run takes %s seconds" % said["seconds"])
+changed = read()
+
+# Loaded, overwritten and deleted.
+print(call("load_script_version", version="good"))
+assert read() == good and "already" in call("load_script_version", version="good")
+assert "changes nothing" in call("write_script", failed=True, script="\r\n".join(line.split(":", 1)[1] for line in good.splitlines()) + "\r\n")
+call("write_script", script="# large\n" * 32000 + "authorize = None\n")
+call("save_script_version", version="good", overwrite=True)
+assert versions() == [("good", True)]
+assert "no version" in call("load_script_version", failed=True, version="absent")
+print(call("delete_script_version", version="good"))
+assert "no version" in call("delete_script_version", failed=True, version="good") and versions() == []
+assert "authorize = None" in call("sed_script", arguments=["-n", "$p"], timeout_seconds=5)
+assert "at most 262144" in call("write_script", failed=True, script="#" * 262145)
 status, _, body = post("/authorizer", {"caller": {"type": "agent", "template": "9f2c", "index": 2}, "path": "agents/list", "request": {}})
 assert (status, json.loads(body)["authorized"]) == (200, False)
-assert test(caller={"type": "agent", "template": "9f2c", "index": 2}, version=0)["decision"] == "queue"
 print("EVERY TOOL ANSWERED")
