@@ -42,4 +42,6 @@ memory=$((memory + 201326592))
 $podman run --detach --name switchboard-check-tool --network container:switchboard-check-postgres --pids-limit 300 --memory "$memory" localhost/switchboard-check-image > /dev/null
 $podman run --rm --network container:switchboard-check-postgres --volume "$root/scripts:/check:ro" switchboard-check python3 -B /check/image-check.py
 echo "The most memory it took: $($podman exec switchboard-check-tool cat /sys/fs/cgroup/memory.peak) of $memory bytes; now $($podman exec switchboard-check-tool grep -E '^anon ' /sys/fs/cgroup/memory.stat)."
+echo "What runs in it, with its memory in KiB:"
+$podman exec switchboard-check-tool sh -c 'for one in /proc/[0-9]*; do [ "$one" = "/proc/$$" ] || echo "$(tr "\0" " " < "$one/cmdline" | cut -c1-60) $(grep -E "^Rss(Anon|File)" "$one/status" | tr -s "\n\t " " ")"; done' || true
 echo "IMAGE CHECK OK"
