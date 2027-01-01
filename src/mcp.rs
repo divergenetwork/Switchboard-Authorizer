@@ -3,8 +3,8 @@
 //! To add a tool: a parameters type, an entry in [`NAMES`] and in
 //! [`all`], and an arm in [`called`].
 //!
-//! Every change of the script is made between [`begin`] and [`keep`]: one
-//! that is no Python, or that changes nothing, makes no version.
+//! Every change an agent writes of the script is made by [`keep`]: one
+//! that is no Python, or that changes nothing, is not made.
 
 use std::sync::Arc;
 
@@ -15,32 +15,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::MutexGuard;
 
 use crate::NAME;
 use crate::filter::{self, Grep, Program, Rewrite};
-use crate::run::Test;
+use crate::run;
 use crate::script::{self, Edit};
 use crate::state::{Shared, State};
-use crate::store::Version;
 
 /// Every tool's name, in the order they are listed.
-const NAMES: [&str; 9] = ["read_script", "write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "restore_script_version", "test_script"];
-
-/// `read_script`'s parameters.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Read {
-    /// The first line to read, from 1. Absent, the first.
-    #[serde(default)]
-    start_line: Option<usize>,
-    /// The last line to read. Absent, the last.
-    #[serde(default)]
-    end_line: Option<usize>,
-    /// The version to read. Absent, the current one.
-    #[serde(default)]
-    version: Option<i64>,
-}
+const NAMES: [&str; 9] = ["write_script", "edit_script", "grep_script", "sed_script", "awk_script", "list_script_versions", "save_script_version", "load_script_version", "delete_script_version"];
 
 /// `write_script`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -54,16 +37,28 @@ struct Write {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Edits {
-    /// The replacements, made in order, each on what the one before it left.
+    /// The edits, which are of different lines. Every line number is of the
+    /// script as it is before any of them.
     edits: Vec<Edit>,
 }
 
-/// `restore_script_version`'s parameters.
+/// `save_script_version`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Restore {
-    /// The version to restore.
-    version: i64,
+struct Save {
+    /// The version's name.
+    version: String,
+    /// Whether this replaces a version that exists. True where there is none
+    /// of that name is an error, and so is false where there is one.
+    overwrite: bool,
+}
+
+/// `load_script_version`'s and `delete_script_version`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    /// The version's name.
+    version: String,
 }
 
 /// The parameters of a tool that takes none.
@@ -74,18 +69,18 @@ struct Nothing {}
 /// Every tool, as `tools/list` states them.
 fn all() -> Vec<Tool> {
     vec![
-        tool::<Read>(
-            "read_script",
-            "Read your script, with its version and its line numbers: at most 1000 lines at once. The script is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. It is not asked about real requests yet: every one is refused.",
+        tool::<Write>(
+            "write_script",
+            "Replace your whole active script. It is Python, with the standard library alone. It defines `authorize(caller, path, request)`, which returns `Approve()`, `Deny(message)` or `Queue()`, imported from `switchboard`. It has no network and no files, and starts no process. It is not asked about requests yet: every one is refused. A change that is not valid Python is refused.",
         ),
-        tool::<Write>("write_script", "Replace your whole script. Every change of the script is a new version, and one that is not valid Python is refused."),
-        tool::<Edits>("edit_script", "Replace exact text in your script. All of the edits are made, or none."),
-        tool::<Grep>("grep_script", "Run GNU grep on your script. It is the input: name no file. There is no shell, so arguments are not quoted for one."),
-        tool::<Rewrite>("sed_script", "Run GNU sed on your script, to see what it prints or, with `save`, to make that the script. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
-        tool::<Rewrite>("awk_script", "Run GNU awk on your script, to see what it prints or, with `save`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
-        tool::<Nothing>("list_script_versions", "List the versions of your script, the newest first. The last 100 are kept, and version 0, the one it began as."),
-        tool::<Restore>("restore_script_version", "Make an older version of your script the current one, as a new version."),
-        tool::<Test>("test_script", "Run your script on a request you make up, and see its decision, what it printed, and its error. Nothing is authorized or refused by it."),
+        tool::<Edits>("edit_script", "Replace, insert and delete lines of your active script by their numbers. All of the edits are made, or none. Answers what changed."),
+        tool::<Grep>("grep_script", "Run GNU grep on your active script: `[\"-n\", \"\"]` reads all of it with its line numbers. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("sed_script", "Run GNU sed on your active script, to see what it prints or, with `apply`, to make that the script: `[\"-n\", \"10,40p\"]` reads lines 10 to 40. The script is the input: name no file, and do not use `-i`. There is no shell, so arguments are not quoted for one."),
+        tool::<Rewrite>("awk_script", "Run GNU awk on your active script, to see what it prints or, with `apply`, to make that the script. The script is the input: name no file. There is no shell, so arguments are not quoted for one."),
+        tool::<Nothing>("list_script_versions", "List the versions you saved, the last saved first, and whether each is the same as the active script."),
+        tool::<Save>("save_script_version", "Save a copy of your active script as a version. Nothing is saved by itself: save before a change you may want to undo. At most 100 are kept."),
+        tool::<Named>("load_script_version", "Replace your active script with a version you saved. What the active script was is lost, unless it is saved."),
+        tool::<Named>("delete_script_version", "Delete a version you saved. The active script stays as it is."),
     ]
 }
 
@@ -100,63 +95,50 @@ fn parameters<P: DeserializeOwned>(arguments: JsonObject) -> Result<P, String> {
     serde_json::from_value(Value::Object(arguments)).map_err(|error| format!("the parameters are not what this tool takes: {error}"))
 }
 
-/// Begin a change: nothing else changes the script until what is answered
-/// is let go. Where `version` is given, only if the script is at it.
-async fn begin(state: &State, version: Option<i64>) -> Result<(MutexGuard<'_, ()>, Version), String> {
-    let changing = state.changing.lock().await;
-    let now = state.store.get(None).await?;
-    match version {
-        Some(version) if version != now.version => Err(format!("the script is at version {}, and not {version}: read it again. Nothing was changed", now.version)),
-        _ => Ok((changing, now)),
-    }
-}
-
-/// Make `script` the version after `now`, and say what changed.
-async fn keep(state: &State, now: &Version, script: &str) -> Result<String, String> {
+/// Make `script` the active one in place of `now`, and say what changed.
+async fn keep(state: &State, now: &str, script: &str) -> Result<String, String> {
     script::fits(script)?;
-    if script == now.script {
-        return Err(format!("that changes nothing: the script is still at version {}", now.version));
+    if script == now {
+        return Err("that changes nothing: the active script is the same already".to_string());
     }
     state.runner.check(script).await?;
-    match state.store.add(now.version, script).await? {
-        Some(version) => Ok(format!("Version {version}. {}", script::changed(&now.script, script))),
-        None => Err("the script was changed by another call meanwhile: read it again. Nothing was changed".to_string()),
-    }
+    state.store.activate(script).await?;
+    Ok(run::ends(&script::changed(now, script)))
 }
 
 /// `sed_script` and `awk_script`.
 async fn rewrite(state: &State, program: Program, asked: Rewrite) -> Result<String, String> {
-    if !asked.save {
-        let kept = state.store.get(asked.version).await?;
-        return Ok(filter::run(&state.runner, program, &kept.script, &asked.arguments, asked.timeout_seconds).await?.shown());
+    // Held for as long as it runs only where it changes the script.
+    let _changing = match asked.apply {
+        true => Some(state.changing.lock().await),
+        false => None,
+    };
+    let now = state.store.active().await?;
+    let wrote = filter::run(&state.runner, program, &now, &asked.arguments, asked.timeout_seconds).await?;
+    match asked.apply {
+        true => keep(state, &now, &wrote.script()?).await,
+        false => Ok(wrote.shown()),
     }
-    let (_changing, now) = begin(state, asked.version).await?;
-    let wrote = filter::run(&state.runner, program, &now.script, &asked.arguments, asked.timeout_seconds).await?;
-    keep(state, &now, &wrote.script()?).await
 }
 
-/// Call the tool `name`.
+/// Call the tool `name`. What changes the active script, or saves it, holds
+/// `changing` from before it reads it.
 async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Value, String> {
     Ok(match name {
-        "read_script" => {
-            let asked: Read = parameters(arguments)?;
-            let kept = state.store.get(asked.version).await?;
-            json!(format!("Version {}. {}", kept.version, script::read(&kept.script, asked.start_line, asked.end_line)?))
-        }
         "write_script" => {
             let asked: Write = parameters(arguments)?;
-            let (_changing, now) = begin(state, None).await?;
-            json!(keep(state, &now, &script::tidy(&asked.script)).await?)
+            let _changing = state.changing.lock().await;
+            json!(keep(state, &state.store.active().await?, &script::tidy(&asked.script)).await?)
         }
         "edit_script" => {
             let asked: Edits = parameters(arguments)?;
-            let (_changing, now) = begin(state, None).await?;
-            json!(keep(state, &now, &script::edit(&now.script, &asked.edits)?).await?)
+            let _changing = state.changing.lock().await;
+            let now = state.store.active().await?;
+            json!(keep(state, &now, &script::edit(&now, &asked.edits)?).await?)
         }
         "grep_script" => {
             let asked: Grep = parameters(arguments)?;
-            let kept = state.store.get(asked.version).await?;
-            json!(filter::run(&state.runner, Program::Grep, &kept.script, &asked.arguments, asked.timeout_seconds).await?.shown())
+            json!(filter::run(&state.runner, Program::Grep, &state.store.active().await?, &asked.arguments, asked.timeout_seconds).await?.shown())
         }
         "sed_script" => json!(rewrite(state, Program::Sed, parameters(arguments)?).await?),
         "awk_script" => json!(rewrite(state, Program::Awk, parameters(arguments)?).await?),
@@ -164,16 +146,27 @@ async fn called(state: &State, name: &str, arguments: JsonObject) -> Result<Valu
             let Nothing {} = parameters(arguments)?;
             json!({ "versions": state.store.list().await? })
         }
-        "restore_script_version" => {
-            let asked: Restore = parameters(arguments)?;
-            let kept = state.store.get(Some(asked.version)).await?;
-            let (_changing, now) = begin(state, None).await?;
-            json!(keep(state, &now, &kept.script).await?)
+        "save_script_version" => {
+            let asked: Save = parameters(arguments)?;
+            let _changing = state.changing.lock().await;
+            state.store.save(&asked.version, &state.store.active().await?, asked.overwrite).await?;
+            json!(format!("The active script is saved as {:?}.", asked.version))
         }
-        "test_script" => {
-            let asked: Test = parameters(arguments)?;
-            let kept = state.store.get(asked.version).await?;
-            state.runner.test(&kept.script, &asked).await?
+        "load_script_version" => {
+            let asked: Named = parameters(arguments)?;
+            let _changing = state.changing.lock().await;
+            let (now, saved) = (state.store.active().await?, state.store.saved(&asked.version).await?);
+            if now == saved {
+                return Ok(json!(format!("The active script is the same as {:?} already.", asked.version)));
+            }
+            // It was the active script once, and so is valid.
+            state.store.activate(&saved).await?;
+            json!(format!("{:?} is loaded. {}", asked.version, run::ends(&script::changed(&now, &saved))))
+        }
+        "delete_script_version" => {
+            let asked: Named = parameters(arguments)?;
+            state.store.delete(&asked.version).await?;
+            json!(format!("The version {:?} is deleted.", asked.version))
         }
         _ => return Err(format!("there is no tool named {name}")),
     })

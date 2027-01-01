@@ -19,9 +19,11 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[cfg(all(test, target_os = "linux"))]
 use diverge_sdk::civilization::creator::Creator;
+#[cfg(all(test, target_os = "linux"))]
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
@@ -54,8 +56,10 @@ const LIBRARY: &str = "/usr/local/lib/switchboard";
 /// The image's Python.
 const PYTHON: &str = "/usr/bin/python3";
 
-/// `test_script`'s parameters.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+/// A question, and how long it may take. No tool asks one yet, and the
+/// tests do.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Test {
     /// Who makes the request, as the civilization states it:
@@ -67,9 +71,6 @@ pub struct Test {
     pub path: String,
     /// The request's body.
     pub request: Map<String, Value>,
-    /// The version to run. Absent, the current one.
-    #[serde(default)]
-    pub version: Option<i64>,
     /// How long it may run, in seconds: 1 to 60.
     pub timeout_seconds: u64,
 }
@@ -124,8 +125,6 @@ pub struct Ran {
     pub printed: String,
     /// Its exit code; nothing where it reached its time limit.
     pub code: Option<i32>,
-    /// How long it ran.
-    pub seconds: f64,
 }
 
 /// The limit a call states, in seconds: rule 3.
@@ -202,7 +201,6 @@ impl Runner {
         // that goes away tells to end it.
         let (stay, gone) = oneshot::channel::<()>();
         let waited = tokio::spawn(async move {
-            let began = Instant::now();
             let (Some(mut input), Some(answer), Some(printed)) = (script.stdin.take(), script.stdout.take(), script.stderr.take()) else { return Err("the script has no input or no output".to_string()) };
             // Not written whole by a script that ended before it read it.
             let given = tokio::spawn(async move { drop(input.write_all(asked.as_bytes()).await) });
@@ -224,7 +222,6 @@ impl Runner {
                     (true, script.wait().await)
                 }
             };
-            let seconds = began.elapsed().as_secs_f64();
             drop(held);
             let code = ended.map_err(|error| format!("the script could not be waited for: {error}"))?.code();
             let _ = given.await;
@@ -236,7 +233,7 @@ impl Runner {
             if answer.len() as u64 > ANSWER {
                 return Err(format!("what it answered is over {ANSWER} bytes"));
             }
-            Ok(Ran { answer, printed, code: if timed_out { None } else { Some(code.unwrap_or(-1)) }, seconds })
+            Ok(Ran { answer, printed, code: if timed_out { None } else { Some(code.unwrap_or(-1)) } })
         });
         let ran = waited.await;
         drop(stay);
@@ -260,7 +257,8 @@ impl Runner {
         }
     }
 
-    /// `test_script`: what `script` decides of the question.
+    /// What `script` decides of the question.
+    #[cfg(all(test, target_os = "linux"))]
     pub async fn test(&self, script: &str, asked: &Test) -> Result<Value, String> {
         let limit = limit(asked.timeout_seconds)?;
         serde_json::from_value::<Creator>(Value::Object(asked.caller.clone())).map_err(|error| format!("`caller` is not one a civilization states: {error}"))?;
@@ -279,7 +277,6 @@ impl Runner {
         if !ran.printed.is_empty() {
             said.insert("output".to_string(), json!(ran.printed));
         }
-        said.insert("seconds".to_string(), json!((ran.seconds * 1000.0).round() / 1000.0));
         Ok(Value::Object(said))
     }
 }
@@ -304,6 +301,8 @@ mod tests {
 /// does. Without it, nothing is tested here.
 #[cfg(all(test, target_os = "linux"))]
 mod confined {
+    use std::time::Instant;
+
     use super::*;
     use crate::store::STARTER;
 

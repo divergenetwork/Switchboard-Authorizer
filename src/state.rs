@@ -13,12 +13,12 @@ use crate::store::Store;
 pub struct State {
     /// The agent that operates this tool, once it is registered.
     pub agent: OnceCell<key::Agent>,
-    /// The script's versions.
+    /// The active script, and the versions saved.
     pub store: Store,
     /// What runs the script.
     pub runner: Runner,
-    /// Held by a change of the script, from the version it reads to the
-    /// one it makes.
+    /// Held by a change of the script, from where it is read to where it
+    /// is kept.
     pub changing: Mutex<()>,
 }
 

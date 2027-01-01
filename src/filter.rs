@@ -35,9 +35,6 @@ use crate::script;
 pub struct Grep {
     /// What follows `grep`, one argument each, as `["-nP", "return (?!Queue)"]`.
     pub arguments: Vec<String>,
-    /// The version to search. Absent, the current one.
-    #[serde(default)]
-    pub version: Option<i64>,
     /// How long it may run, in seconds: 1 to 60.
     pub timeout_seconds: u64,
 }
@@ -48,13 +45,10 @@ pub struct Grep {
 pub struct Rewrite {
     /// What follows the program's name, one argument each, as `["-E", "10,20d"]`.
     pub arguments: Vec<String>,
-    /// Whether what it prints becomes the script. Absent, it is only shown.
+    /// Whether what it prints becomes the active script. Absent, it is only
+    /// shown.
     #[serde(default)]
-    pub save: bool,
-    /// The version to run on. Absent, the current one. With `save`, nothing
-    /// is changed unless the script is at it: give it with line numbers.
-    #[serde(default)]
-    pub version: Option<i64>,
+    pub apply: bool,
     /// How long it may run, in seconds: 1 to 60.
     pub timeout_seconds: u64,
 }
@@ -186,7 +180,7 @@ mod tests {
     use super::*;
 
     fn ran(answer: &[u8], printed: &str, code: Option<i32>) -> Ran {
-        Ran { answer: answer.to_vec(), printed: printed.to_string(), code, seconds: 0.0 }
+        Ran { answer: answer.to_vec(), printed: printed.to_string(), code }
     }
 
     #[test]

@@ -26,6 +26,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # since the proxy is beside the program.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt-multi-thread", "sync", "fs", "io-util", "macros", "process", "time"] }
+imara-diff = "0.2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # What confines a script: the account and the limits; Landlock; seccomp.
