@@ -53,7 +53,7 @@ runs, and every request waits for the agent.
      "extra_memory": 201326592,
      "extra_disk": 0,
      "arguments": {"concurrency": 4},
-     "authorizer": "none"
+     "authorizer": "admin"
    }
    ```
 
@@ -68,14 +68,28 @@ runs, and every request waits for the agent.
   are taken in the order they came. A request that waits for the agent, or for another agent, is not counted.
 - **`extra_memory`** is to be 67108864 bytes (64 MiB) for each of `concurrency` after the first: 201326592
   for 4.
-- **`authorizer`** is what this tool itself may do. `"none"` is enough unless its script forwards requests:
-  then it must be one that allows it `tools/list` and `tools/api`.
+- **`authorizer`** is what this tool itself may do. `"admin"` works. To allow it less, name an authorizer tool
+  that allows it `agents/message`, to tell its agent what waits, and `tools/list` and `tools/api`, if its
+  script forwards requests. With `"none"` its agent is told nothing, and every forward fails.
+- **Do not make it its own authorizer**: telling its agent that a request waits would itself wait for the agent.
 - **Do not make it decide for the agent that operates it** before that agent's script approves what the
   agent needs: a request of its own would wait for the agent to approve it.
 
 ## Using it
 
-The agent is not told when a request waits for it. Ask it to look, or have it look by itself.
+When requests wait for the agent, the tool tells it with a chat message:
+
+```text
+<Switchboard-Authorizer>
+You have 3 requests waiting
+</Switchboard-Authorizer>
+```
+
+- **The count is of every request that waits**, new or not.
+- **At most once a minute**, and only when a request it was not told of waits.
+- **It starts an agent that is not running.**
+- **It is sent again every minute until it is delivered.** One that your authorizer refuses is not: the next
+  is sent when another request comes.
 
 A request waits for as long as its caller does, and nothing decides it but the agent. Without a handler,
 that is every request.
