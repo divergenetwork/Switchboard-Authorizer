@@ -81,9 +81,10 @@ A new script returns `Queue()` for everything.
 
 | tool | what it does |
 |---|---|
+| `read_script` | reads the script, or a range of its lines |
 | `write_script` | replaces the whole script |
 | `edit_script` | replaces, inserts and deletes lines by number |
-| `grep_script` | runs GNU `grep` on it, to read it or to search it |
+| `grep_script` | runs GNU `grep` on it, to search it or to see its line numbers |
 | `sed_script`, `awk_script` | run GNU `sed` or `awk` on it, to see what that prints or to make it the script |
 | `list_script_versions` | lists the versions it saved |
 | `save_script_version` | saves a copy of the script under a name |

@@ -52,7 +52,7 @@ assert post("/api/anything", {})[0] == 404
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
 rpc("notifications/initialized", {}, None)
 tools = rpc("tools/list", {})["tools"]
-assert len(tools) == 9
+assert len(tools) == 10
 print("tools/list is %d bytes" % len(json.dumps(tools)))
 
 def read():
@@ -67,6 +67,9 @@ def versions():
 starter = read()
 print(starter)
 assert "5:    return Queue()" in starter and versions() == []
+
+assert call("read_script", start_line=4, end_line=900) == "def authorize(caller, path, request):\n    return Queue()\n"
+assert call("read_script").startswith("from switchboard import") and call("read_script", start_line=6) == ""
 
 # Lines, by number.
 print(call("edit_script", edits=[
