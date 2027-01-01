@@ -39,7 +39,7 @@ pub async fn register(State(state): State<Shared>, Json(request): Json<Request>)
         return Err((StatusCode::CONFLICT, Json(json!({ "kind": "registered", "error": "already registered, and it never changes" }))));
     }
     // Rule 4.
-    tokio::spawn(notify::work(state.clone(), state.notifier.woken()));
+    tokio::spawn(notify::work(state.clone(), state.queue.changes()));
     Ok(StatusCode::NO_CONTENT)
 }
 

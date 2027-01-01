@@ -7,7 +7,6 @@ use diverge_sdk::container_proxy::inside::register::request::Request;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::line::Line;
-use crate::notify::Notifier;
 use crate::peers::Peers;
 use crate::query::Reader;
 use crate::queue::Queue;
@@ -35,8 +34,9 @@ pub struct State {
     pub runner: Runner,
     /// The requests that wait for the agent.
     pub queue: Queue,
-    /// What tells the agent of them.
-    pub notifier: Notifier,
+    /// What a test answers the notifications with, where there is one.
+    #[cfg(test)]
+    pub agent: Option<crate::notify::fake::Agent>,
     /// What the agent reads them by.
     pub reader: Reader,
     /// Other agents' Switchboard-Authorizers.

@@ -16,11 +16,12 @@
 //!    door, and the request then stays until it is decided.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
 use diverge_sdk::shared::containers::authorizer::response::Answer;
 use serde::Deserialize;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::run::Question;
 use crate::state::{Shared, State};
@@ -28,43 +29,95 @@ use crate::store::failed;
 
 /// Who waits for an answer, each by its request's id.
 #[derive(Default)]
-pub struct Queue(Mutex<HashMap<i64, Caller>>);
+pub struct Queue {
+    callers: Mutex<HashMap<i64, Caller>>,
+    /// Told of each request that comes to the queue, and each that goes.
+    changed: watch::Sender<()>,
+}
 
 /// One who waits.
 struct Caller {
     decided: oneshot::Sender<Answer>,
-    /// Whether a notification covered its request: see
-    /// [`notify`](crate::notify).
-    told: bool,
+    /// What the agent can know of its request.
+    seen: Seen,
+}
+
+#[derive(PartialEq)]
+enum Seen {
+    /// It is not shown to the agent yet, and is not in the queue.
+    Hidden,
+    /// It is shown, and no notification covered it.
+    Untold,
+    /// A notification covered it: see [`notify`](crate::notify).
+    Told,
+}
+
+/// The requests that are in the queue, one at least: [`Queue::waiting`]
+/// alone makes this, and makes none of an empty queue.
+pub struct Waiting {
+    /// How many.
+    pub count: NonZeroUsize,
+    /// Those that no notification covered.
+    pub untold: Vec<i64>,
 }
 
 impl Queue {
-    /// How many wait, and which of them no notification covered.
-    pub async fn untold(&self) -> (usize, Vec<i64>) {
-        let waiting = self.0.lock().await;
-        (waiting.len(), waiting.iter().filter(|(_, caller)| !caller.told).map(|(id, _)| *id).collect())
+    /// The requests in the queue now, where there are any.
+    pub async fn waiting(&self) -> Option<Waiting> {
+        let callers = self.callers.lock().await;
+        let shown = || callers.iter().filter(|(_, caller)| caller.seen != Seen::Hidden);
+        let count = NonZeroUsize::new(shown().count())?;
+        Some(Waiting { count, untold: shown().filter(|(_, caller)| caller.seen == Seen::Untold).map(|(id, _)| *id).collect() })
     }
 
-    /// A notification covered `ids`.
-    pub async fn told(&self, ids: &[i64]) {
-        let mut waiting = self.0.lock().await;
-        for id in ids {
-            if let Some(caller) = waiting.get_mut(id) {
-                caller.told = true;
+    /// Every change of the queue from now on.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// A notification covered `waiting`.
+    pub async fn told(&self, waiting: &Waiting) {
+        let mut callers = self.callers.lock().await;
+        for id in &waiting.untold {
+            if let Some(caller) = callers.get_mut(id) {
+                caller.seen = Seen::Told;
             }
         }
     }
 
-    /// A request that waits, with no database.
-    #[cfg(test)]
-    pub async fn put(&self, id: i64) {
-        self.0.lock().await.insert(id, Caller { decided: oneshot::channel().0, told: false });
+    /// Keep who waits for `id`, and what it hears the answer by.
+    async fn put(&self, id: i64) -> oneshot::Receiver<Answer> {
+        let (decided, answer) = oneshot::channel();
+        self.callers.lock().await.insert(id, Caller { decided, seen: Seen::Hidden });
+        answer
     }
 
-    /// It waits no longer.
+    /// The agent is shown `id` from here on.
+    async fn show(&self, id: i64) {
+        if let Some(caller) = self.callers.lock().await.get_mut(&id) {
+            caller.seen = Seen::Untold;
+        }
+        self.changed.send_replace(());
+    }
+
+    /// Who waited for `id`, and waits no longer.
+    async fn take(&self, id: i64) -> Option<Caller> {
+        let taken = self.callers.lock().await.remove(&id);
+        self.changed.send_replace(());
+        taken
+    }
+
+    /// A request in the queue, with no database.
     #[cfg(test)]
-    pub async fn take(&self, id: i64) {
-        self.0.lock().await.remove(&id);
+    pub async fn queued(&self, id: i64) {
+        drop(self.put(id).await);
+        self.show(id).await;
+    }
+
+    /// It is decided.
+    #[cfg(test)]
+    pub async fn decided(&self, id: i64) {
+        self.take(id).await;
     }
 }
 
@@ -83,7 +136,7 @@ impl Drop for Held {
     fn drop(&mut self) {
         let (state, id) = (self.state.clone(), self.id);
         tokio::spawn(async move {
-            state.queue.0.lock().await.remove(&id);
+            state.queue.take(id).await;
             // One that could not be deleted is deleted by the next start.
             let _ = gone(&state, id).await;
         });
@@ -117,7 +170,7 @@ pub async fn hold(state: &Shared, arrived_at: DateTime<Utc>, question: &Question
 }
 
 /// A request in the queue, and its answer once there is one.
-pub struct Waiting {
+pub struct Queued {
     _held: Held,
     answer: oneshot::Receiver<Answer>,
 }
@@ -125,17 +178,16 @@ pub struct Waiting {
 impl Held {
     /// Queue it: show it to the agent, with the `error` that brought it
     /// here, where one did.
-    pub async fn queue(self, error: Option<String>) -> Result<Waiting, String> {
-        let (decided, answer) = oneshot::channel();
+    pub async fn queue(self, error: Option<String>) -> Result<Queued, String> {
         // First, so that none the agent is shown has nobody to answer.
-        self.state.queue.0.lock().await.insert(self.id, Caller { decided, told: false });
+        let answer = self.state.queue.put(self.id).await;
         sqlx::query("update requests set queued_at = now(), error = $2 where id = $1").bind(self.id).bind(error.as_deref().map(kept)).execute(self.state.store.instance().await?).await.map_err(failed)?;
-        self.state.notifier.queued();
-        Ok(Waiting { _held: self, answer })
+        self.state.queue.show(self.id).await;
+        Ok(Queued { _held: self, answer })
     }
 }
 
-impl Waiting {
+impl Queued {
     /// What the agent decides, however long it takes.
     pub async fn answer(self) -> Result<Answer, String> {
         self.answer.await.map_err(|_| "the request was lost before it was decided".to_string())
@@ -144,9 +196,10 @@ impl Waiting {
 
 /// `approve_request` and `deny_request`: rule 3.
 pub async fn decide(state: &State, id: i64, answer: Answer) -> Result<(), String> {
-    let waiting = state.queue.0.lock().await.remove(&id).ok_or_else(|| format!("no request {id} is waiting: it was decided, or its caller left, or there was none"))?;
+    let waiting = state.queue.take(id).await.ok_or_else(|| format!("no request {id} is waiting: it was decided, or its caller left, or there was none"))?;
     if let Err(why) = gone(state, id).await {
-        state.queue.0.lock().await.insert(id, waiting);
+        state.queue.callers.lock().await.insert(id, waiting);
+        state.queue.changed.send_replace(());
         return Err(why);
     }
     waiting.decided.send(answer).map_err(|_| format!("the caller of the request {id} left before this, and was told nothing"))

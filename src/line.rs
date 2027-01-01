@@ -345,12 +345,13 @@ mod confined {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_goes_with_its_caller_and_with_the_start() {
         let Some(here) = here("goes", 1).await else { return };
-        let mut woken = here.state.notifier.woken();
+        let mut woken = here.state.queue.changes();
         let waits = here.asks("/authorizer", 0, QUESTION).await;
         let (id, _) = here.queued().await;
         // The agent is to be told of it.
         woken.changed().await.expect("woken");
-        assert_eq!(here.state.queue.untold().await, (1, vec![id]));
+        let waiting = here.state.queue.waiting().await.expect("one");
+        assert_eq!((waiting.count.get(), waiting.untold), (1, vec![id]));
         waits.abort();
         let _ = waits.await;
         for _ in 0..200 {
